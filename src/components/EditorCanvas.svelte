@@ -1,0 +1,757 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { inkFor } from '../lib/color'
+  import type { Layer } from '../lib/doc/model'
+  import { editor } from '../lib/editor.svelte'
+  import { distance } from '../lib/geometry/polygon'
+  import {
+    fitView,
+    keepInView,
+    panBy,
+    pinch,
+    scaleLimits,
+    screenToWorld,
+    worldToScreen,
+    zoomAt,
+    type Point,
+    type Size,
+    type View,
+  } from '../lib/view/viewport'
+
+  let { photo }: { photo: HTMLCanvasElement } = $props()
+
+  const ACCENT = '#5ec8ff'
+
+  let container: HTMLDivElement
+  let canvas: HTMLCanvasElement
+  let ctx: CanvasRenderingContext2D | null = null
+
+  let viewport: Size = { width: 0, height: 0 }
+  let view: View = $state({ scale: 1, x: 0, y: 0 })
+  /** True until the user zooms or pans; while true, resizing re-fits the photo. */
+  let fitted = true
+
+  const photoSize = $derived<Size>({ width: photo.width, height: photo.height })
+  const zoomPercent = $derived(Math.round(view.scale * 100))
+
+  // --- Gesture state -------------------------------------------------------
+
+  /**
+   * What the current pointer gesture is doing:
+   * pan: one pointer moving the view; pinch: two pointers zooming and panning;
+   * place: a polygon corner following the pointer until release;
+   * pick: the eyedropper sampling under the pointer until release;
+   * idle: ignoring pointers until all are lifted (e.g. after a pinch).
+   */
+  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'pick' | 'idle'
+  let mode: Mode = $state('none')
+  const pointers = new Map<number, Point>()
+  let pointerType = 'mouse'
+
+  /** Corner being placed, in photo pixels; follows the pointer until release. */
+  let candidate: Point | null = null
+  /** Mouse position when hovering, in screen pixels. */
+  let hover: Point | null = null
+  /** Eyedropper preview: screen point and colour under it. */
+  let pickPreview: { at: Point; color: string } | null = null
+  let spaceHeld = $state(false)
+
+  const cursor = $derived.by(() => {
+    if (mode === 'pan') return 'grabbing'
+    if (spaceHeld || (editor.tool === 'hand' && !editor.pickingLayerId)) return 'grab'
+    return 'crosshair'
+  })
+
+  // --- Rendering -----------------------------------------------------------
+
+  let frame = 0
+  function requestDraw() {
+    if (!frame) frame = requestAnimationFrame(draw)
+  }
+
+  // Redraw whenever anything drawn on the canvas changes.
+  $effect(() => {
+    void editor.doc
+    void editor.draft
+    void editor.activeLayerId
+    void editor.outlines
+    void editor.pickingLayerId
+    requestDraw()
+  })
+
+  // Clear transient state when the tool or picking mode changes.
+  $effect(() => {
+    void editor.tool
+    void editor.pickingLayerId
+    candidate = null
+    pickPreview = null
+    requestDraw()
+  })
+
+  function layerPath(layer: Layer): Path2D {
+    const path = new Path2D()
+    for (const shape of layer.shapes) {
+      shape.points.forEach((p, i) => (i === 0 ? path.moveTo(p.x, p.y) : path.lineTo(p.x, p.y)))
+      path.closePath()
+    }
+    return path
+  }
+
+  function draw() {
+    frame = 0
+    if (!ctx) return
+    const dpr = window.devicePixelRatio || 1
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+
+    drawScene(view)
+
+    // Screen space.
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    drawLoupe()
+    if (pointerType === 'mouse') drawPickPreview()
+  }
+
+  /** Draw the photo, layers and polygon in progress through view `v`. */
+  function drawScene(v: View) {
+    if (!ctx) return
+    const dpr = window.devicePixelRatio || 1
+    ctx.setTransform(dpr * v.scale, 0, 0, dpr * v.scale, dpr * v.x, dpr * v.y)
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(photo, 0, 0)
+
+    const px = 1 / v.scale // one screen pixel, in photo pixels
+    ctx.lineJoin = 'round'
+    ctx.lineCap = 'round'
+
+    // Layers bottom to top. Each layer fills as one path so its overlapping
+    // shapes merge into a single flat colour.
+    for (const layer of editor.doc.layers) {
+      if (!layer.visible || layer.shapes.length === 0) continue
+      const path = layerPath(layer)
+      ctx.globalAlpha = layer.opacity
+      ctx.fillStyle = layer.color
+      ctx.fill(path)
+      ctx.globalAlpha = 1
+      if (editor.outlines) {
+        ctx.lineWidth = 1.25 * px
+        ctx.strokeStyle = inkFor(layer.color)
+        ctx.stroke(path)
+      }
+    }
+
+    // The active layer's shapes are always outlined, on top of everything.
+    const active = editor.activeLayer
+    if (active && active.visible && active.shapes.length > 0) {
+      ctx.lineWidth = 2 * px
+      ctx.strokeStyle = ACCENT
+      ctx.stroke(layerPath(active))
+    }
+
+    drawDraft(px)
+  }
+
+  const LOUPE_RADIUS = 60
+  /** How far above the finger the loupe's centre sits. */
+  const LOUPE_OFFSET = 110
+  const LOUPE_ZOOM = 3
+
+  /**
+   * Touch and pen only: a magnified view, offset above the finger, of the spot
+   * where the corner will land or the colour will be sampled.
+   */
+  function drawLoupe() {
+    if (!ctx || pointerType === 'mouse') return
+    const focus =
+      mode === 'place' ? candidate : mode === 'pick' && pickPreview ? screenToWorld(view, pickPreview.at) : null
+    if (!focus) return
+
+    const at = worldToScreen(view, focus)
+    const r = LOUPE_RADIUS
+    const margin = 8
+    // Above the finger, or below it when there's no room at the top.
+    let cy = at.y - LOUPE_OFFSET
+    if (cy - r < margin) cy = at.y + LOUPE_OFFSET
+    const cx = Math.min(viewport.width - r - margin, Math.max(r + margin, at.x))
+
+    // Magnify relative to the current zoom, without going absurdly far in.
+    const scale = Math.max(view.scale * 1.5, Math.min(view.scale * LOUPE_ZOOM, 16))
+    const loupeView: View = { scale, x: cx - focus.x * scale, y: cy - focus.y * scale }
+
+    const dpr = window.devicePixelRatio || 1
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, 0, Math.PI * 2)
+    ctx.clip()
+    ctx.fillStyle = '#1e1f22'
+    ctx.fill()
+    drawScene(loupeView)
+    ctx.restore()
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    // Rim: the sampled colour when picking, otherwise white.
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, 0, Math.PI * 2)
+    if (mode === 'pick' && pickPreview) {
+      ctx.lineWidth = 10
+      ctx.strokeStyle = pickPreview.color
+      ctx.stroke()
+      ctx.beginPath()
+      ctx.arc(cx, cy, r + 5, 0, Math.PI * 2)
+      ctx.lineWidth = 1.5
+      ctx.strokeStyle = '#ffffff'
+      ctx.stroke()
+    } else {
+      ctx.lineWidth = 3
+      ctx.strokeStyle = '#ffffff'
+      ctx.stroke()
+    }
+    ctx.beginPath()
+    ctx.arc(cx, cy, r + 1.5, 0, Math.PI * 2)
+    ctx.lineWidth = 1
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)'
+    ctx.stroke()
+
+    // Crosshair with a gap at the exact spot.
+    const gap = 4
+    const arm = 14
+    const segments: [number, number, number, number][] = [
+      [cx - gap - arm, cy, cx - gap, cy],
+      [cx + gap, cy, cx + gap + arm, cy],
+      [cx, cy - gap - arm, cx, cy - gap],
+      [cx, cy + gap, cx, cy + gap + arm],
+    ]
+    for (const [width, color] of [
+      [3, 'rgba(0, 0, 0, 0.6)'],
+      [1.5, '#ffffff'],
+    ] as const) {
+      ctx.beginPath()
+      for (const [x0, y0, x1, y1] of segments) {
+        ctx.moveTo(x0, y0)
+        ctx.lineTo(x1, y1)
+      }
+      ctx.lineWidth = width
+      ctx.strokeStyle = color
+      ctx.stroke()
+    }
+  }
+
+  function closeRadius() {
+    return pointerType === 'mouse' ? 12 : 24
+  }
+
+  /** Whether a screen point would close the polygon being drawn. */
+  function closesDraft(screen: Point): boolean {
+    const draft = editor.draft
+    return draft.length >= 3 && distance(worldToScreen(view, draft[0]), screen) <= closeRadius()
+  }
+
+  function drawDraft(px: number) {
+    if (!ctx) return
+    const draft = editor.draft
+    const hovering =
+      hover && pointerType === 'mouse' && mode === 'none' && editor.tool === 'polygon' && !editor.pickingLayerId && !spaceHeld
+    // Where the next corner would go: the corner being placed, or the hovering mouse.
+    const nextScreen = candidate ? worldToScreen(view, candidate) : hovering ? hover : null
+    const closing = nextScreen !== null && closesDraft(nextScreen)
+    const next = nextScreen && !closing ? screenToWorld(view, nextScreen) : null
+
+    if (draft.length === 0 && !candidate) return
+
+    // Preview fill of the shape so far, in the active layer's colour.
+    const fillPoints = next ? [...draft, next] : draft
+    if (fillPoints.length >= 3 && editor.activeLayer) {
+      ctx.beginPath()
+      fillPoints.forEach((p, i) => (i === 0 ? ctx!.moveTo(p.x, p.y) : ctx!.lineTo(p.x, p.y)))
+      ctx.closePath()
+      ctx.globalAlpha = 0.35
+      ctx.fillStyle = editor.activeLayer.color
+      ctx.fill()
+      ctx.globalAlpha = 1
+    }
+
+    // Edges placed so far.
+    ctx.strokeStyle = ACCENT
+    ctx.lineWidth = 2 * px
+    if (draft.length > 1) {
+      ctx.beginPath()
+      draft.forEach((p, i) => (i === 0 ? ctx!.moveTo(p.x, p.y) : ctx!.lineTo(p.x, p.y)))
+      ctx.stroke()
+    }
+
+    // Dashed edges to the next corner, and back to the first.
+    if (draft.length > 0 && (next || closing)) {
+      const last = draft[draft.length - 1]
+      const to = closing ? draft[0] : next!
+      ctx.setLineDash([6 * px, 4 * px])
+      ctx.beginPath()
+      ctx.moveTo(last.x, last.y)
+      ctx.lineTo(to.x, to.y)
+      if (next && draft.length >= 2) {
+        ctx.globalAlpha = 0.5
+        ctx.stroke()
+        ctx.beginPath()
+        ctx.moveTo(next.x, next.y)
+        ctx.lineTo(draft[0].x, draft[0].y)
+      }
+      ctx.stroke()
+      ctx.globalAlpha = 1
+      ctx.setLineDash([])
+    }
+
+    // Corners.
+    draft.forEach((p, i) => {
+      const isFirst = i === 0 && draft.length >= 3
+      dot(p, (isFirst ? 7 : 4.5) * px, isFirst && closing ? '#ffffff' : ACCENT, px)
+    })
+    // On touch the loupe's crosshair marks the spot; a dot would hide it.
+    if (candidate && !closing && pointerType === 'mouse') dot(candidate, 6 * px, '#ffffff', px)
+  }
+
+  function dot(p: Point, r: number, fill: string, px: number) {
+    if (!ctx) return
+    ctx.beginPath()
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2)
+    ctx.fillStyle = fill
+    ctx.fill()
+    ctx.lineWidth = 1.5 * px
+    ctx.strokeStyle = '#1e1f22'
+    ctx.stroke()
+  }
+
+  function drawPickPreview() {
+    if (!ctx || !pickPreview) return
+    const { at, color } = pickPreview
+    // Show the colour above the finger so it isn't hidden; below if too close to the top.
+    const offset = pointerType === 'mouse' ? 44 : 76
+    const cy = at.y - offset < 32 ? at.y + offset : at.y - offset
+    ctx.beginPath()
+    ctx.arc(at.x, cy, 26, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+    ctx.lineWidth = 4
+    ctx.strokeStyle = '#ffffff'
+    ctx.stroke()
+    ctx.lineWidth = 1
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)'
+    ctx.stroke()
+    // Target ring at the sampled spot.
+    ctx.beginPath()
+    ctx.arc(at.x, at.y, 6, 0, Math.PI * 2)
+    ctx.lineWidth = 2
+    ctx.strokeStyle = '#ffffff'
+    ctx.stroke()
+  }
+
+  // --- View ----------------------------------------------------------------
+
+  function setView(next: View, userAction = true) {
+    view = keepInView(next, photoSize, viewport)
+    if (userAction) fitted = false
+    requestDraw()
+  }
+
+  function fit() {
+    if (!viewport.width || !viewport.height) return
+    setView(fitView(photoSize, viewport), false)
+    fitted = true
+  }
+
+  function limits() {
+    return scaleLimits(photoSize, viewport)
+  }
+
+  function zoomBy(factor: number) {
+    setView(zoomAt(view, { x: viewport.width / 2, y: viewport.height / 2 }, factor, limits()))
+  }
+
+  // Re-fit whenever a new photo is loaded.
+  $effect(() => {
+    void photo
+    fit()
+  })
+
+  // --- Pointer gestures ----------------------------------------------------
+  // One pointer uses the current tool; two pointers always pinch-zoom and pan.
+
+  function localPoint(e: { clientX: number; clientY: number }): Point {
+    const rect = canvas.getBoundingClientRect()
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+  }
+
+  /** A photo point clamped to the photo's edges. */
+  function toPhoto(screen: Point): Point {
+    const p = screenToWorld(view, screen)
+    return {
+      x: Math.min(photoSize.width, Math.max(0, p.x)),
+      y: Math.min(photoSize.height, Math.max(0, p.y)),
+    }
+  }
+
+  function samplePick(screen: Point) {
+    // Average over a few screen pixels' worth of photo, whatever the zoom.
+    const radius = Math.min(12, Math.max(1, Math.round(4 / view.scale)))
+    const color = editor.sampleColor(screenToWorld(view, screen), radius)
+    pickPreview = color ? { at: screen, color } : null
+    requestDraw()
+  }
+
+  function onPointerDown(e: PointerEvent) {
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return
+    e.preventDefault()
+    canvas.setPointerCapture(e.pointerId)
+    const p = localPoint(e)
+    pointers.set(e.pointerId, p)
+    pointerType = e.pointerType
+
+    if (pointers.size === 2) {
+      // A second finger turns any one-finger action into a pinch; nothing gets placed.
+      mode = 'pinch'
+      candidate = null
+      pickPreview = null
+      requestDraw()
+      return
+    }
+    if (pointers.size > 2 || mode !== 'none') return
+
+    if (e.button === 1 || spaceHeld || (editor.tool === 'hand' && !editor.pickingLayerId)) {
+      mode = 'pan'
+    } else if (editor.pickingLayerId) {
+      mode = 'pick'
+      samplePick(p)
+    } else if (editor.tool === 'polygon') {
+      if (!editor.activeLayer) {
+        editor.message = 'Add a layer first.'
+        mode = 'idle'
+        return
+      }
+      mode = 'place'
+      candidate = toPhoto(p)
+      requestDraw()
+    }
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    const p = localPoint(e)
+    if (e.pointerType === 'mouse') {
+      pointerType = 'mouse'
+      hover = p
+      if (mode === 'none') requestDraw()
+    }
+
+    const prev = pointers.get(e.pointerId)
+    if (!prev) return
+
+    if (mode === 'pinch') {
+      const [idA, idB] = Array.from(pointers.keys())
+      if (e.pointerId !== idA && e.pointerId !== idB) {
+        pointers.set(e.pointerId, p)
+        return
+      }
+      const a0 = pointers.get(idA)!
+      const b0 = pointers.get(idB)!
+      pointers.set(e.pointerId, p)
+      setView(pinch(view, a0, b0, pointers.get(idA)!, pointers.get(idB)!, limits()))
+      return
+    }
+
+    pointers.set(e.pointerId, p)
+    if (mode === 'pan') {
+      setView(panBy(view, p.x - prev.x, p.y - prev.y))
+    } else if (mode === 'place') {
+      candidate = toPhoto(p)
+      requestDraw()
+    } else if (mode === 'pick') {
+      samplePick(p)
+    }
+  }
+
+  function onPointerUp(e: PointerEvent) {
+    if (!pointers.has(e.pointerId)) return
+    const p = localPoint(e)
+    pointers.delete(e.pointerId)
+
+    if (mode === 'place') {
+      if (closesDraft(p)) editor.closeDraft()
+      else editor.addDraftPoint(toPhoto(p))
+      candidate = null
+    } else if (mode === 'pick') {
+      if (pickPreview) editor.pickColor(pickPreview.color)
+      pickPreview = null
+    }
+
+    // After a pinch, ignore the remaining finger until it lifts too.
+    mode = pointers.size === 0 ? 'none' : 'idle'
+    requestDraw()
+  }
+
+  function onPointerCancel(e: PointerEvent) {
+    pointers.delete(e.pointerId)
+    candidate = null
+    pickPreview = null
+    mode = pointers.size === 0 ? 'none' : 'idle'
+    requestDraw()
+  }
+
+  function onPointerLeave() {
+    hover = null
+    requestDraw()
+  }
+
+  // --- Wheel, trackpad and keyboard ----------------------------------------
+
+  function onWheel(e: WheelEvent) {
+    e.preventDefault()
+    const unit = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1
+    const dx = e.deltaX * unit
+    const dy = e.deltaY * unit
+    if (e.ctrlKey || e.metaKey) {
+      // Trackpad pinch arrives as ctrl+wheel with small deltas, so it needs more
+      // sensitivity than a Cmd/Ctrl + mouse wheel.
+      const sensitivity = e.ctrlKey && !e.metaKey ? 0.01 : 0.002
+      setView(zoomAt(view, localPoint(e), Math.exp(-dy * sensitivity), limits()))
+    } else {
+      // Two-finger scroll (or a mouse wheel) pans; Shift+wheel pans sideways.
+      setView(e.shiftKey && dx === 0 ? panBy(view, -dy, 0) : panBy(view, -dx, -dy))
+    }
+  }
+
+  // Desktop Safari reports trackpad pinch as non-standard gesture events.
+  interface GestureEvent extends UIEvent {
+    scale: number
+    clientX: number
+    clientY: number
+  }
+  let gestureScale = 1
+
+  function onGestureStart(e: Event) {
+    e.preventDefault()
+    gestureScale = 1
+  }
+
+  function onGestureChange(e: Event) {
+    e.preventDefault()
+    // On touch screens, pointer events already handle the pinch.
+    if (pointers.size > 0) return
+    const g = e as GestureEvent
+    setView(zoomAt(view, localPoint(g), g.scale / gestureScale, limits()))
+    gestureScale = g.scale
+  }
+
+  function isTyping(target: EventTarget | null) {
+    return (
+      target instanceof HTMLElement &&
+      (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+    )
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === ' ') {
+      e.preventDefault()
+      if (!spaceHeld) {
+        spaceHeld = true
+        requestDraw()
+      }
+    } else if (e.key === '+' || e.key === '=') {
+      zoomBy(1.25)
+    } else if (e.key === '-' || e.key === '_') {
+      zoomBy(0.8)
+    } else if (e.key === '0') {
+      fit()
+    }
+  }
+
+  function onKeyUp(e: KeyboardEvent) {
+    if (e.key === ' ') {
+      spaceHeld = false
+      requestDraw()
+    }
+  }
+
+  // --- Setup ---------------------------------------------------------------
+
+  onMount(() => {
+    ctx = canvas.getContext('2d')
+
+    const resize = new ResizeObserver(() => {
+      const rect = container.getBoundingClientRect()
+      const dpr = window.devicePixelRatio || 1
+      viewport = { width: rect.width, height: rect.height }
+      canvas.width = Math.round(rect.width * dpr)
+      canvas.height = Math.round(rect.height * dpr)
+      if (fitted) fit()
+      else setView(view, false)
+      requestDraw()
+    })
+    resize.observe(container)
+
+    // Added by hand so they can call preventDefault (non-passive).
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+    canvas.addEventListener('gesturestart', onGestureStart)
+    canvas.addEventListener('gesturechange', onGestureChange)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    const onBlur = () => (spaceHeld = false)
+    window.addEventListener('blur', onBlur)
+
+    return () => {
+      resize.disconnect()
+      cancelAnimationFrame(frame)
+      canvas.removeEventListener('wheel', onWheel)
+      canvas.removeEventListener('gesturestart', onGestureStart)
+      canvas.removeEventListener('gesturechange', onGestureChange)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  })
+</script>
+
+<div class="stage" bind:this={container}>
+  <canvas
+    bind:this={canvas}
+    style:cursor
+    onpointerdown={onPointerDown}
+    onpointermove={onPointerMove}
+    onpointerup={onPointerUp}
+    onpointercancel={onPointerCancel}
+    onpointerleave={onPointerLeave}
+    oncontextmenu={(e) => e.preventDefault()}
+  ></canvas>
+
+  {#if editor.pickingLayer}
+    <div class="banner">
+      <span class="swatch" style:background={editor.pickingLayer.color}></span>
+      <span>Tap the photo to pick a color for <b>{editor.pickingLayer.name}</b></span>
+      <button type="button" onclick={() => editor.cancelPicking()}>Cancel</button>
+    </div>
+  {:else if editor.draft.length > 0}
+    <div class="banner">
+      <button type="button" onclick={() => editor.cancelDraft()}>Cancel</button>
+      <span class="count">{editor.draft.length} {editor.draft.length === 1 ? 'corner' : 'corners'}</span>
+      <button
+        type="button"
+        class="done"
+        disabled={editor.draft.length < 3}
+        onclick={() => editor.closeDraft()}
+      >
+        Done
+      </button>
+    </div>
+  {/if}
+
+  <div class="zoom" role="toolbar" aria-label="Zoom">
+    <button type="button" onclick={() => zoomBy(0.8)} aria-label="Zoom out">−</button>
+    <button type="button" class="percent" onclick={fit} title="Fit to screen (0)">{zoomPercent}%</button>
+    <button type="button" onclick={() => zoomBy(1.25)} aria-label="Zoom in">+</button>
+  </div>
+</div>
+
+<style>
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  .banner {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    max-width: calc(100% - 24px);
+    padding: 0.4rem 0.4rem 0.4rem 0.75rem;
+    background: var(--panel);
+    border-radius: 10px;
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+    font-size: 0.9rem;
+  }
+
+  .banner .swatch {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 2px solid rgb(255 255 255 / 0.8);
+  }
+
+  .banner .count {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .banner button {
+    flex: none;
+    min-height: 36px;
+    padding: 0 0.9rem;
+    border: 0;
+    border-radius: 8px;
+    background: rgb(255 255 255 / 0.08);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .banner .done {
+    background: var(--accent);
+    color: #0d2230;
+    font-weight: 600;
+  }
+
+  .banner button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .zoom {
+    position: absolute;
+    right: calc(12px + env(safe-area-inset-right));
+    bottom: 12px;
+    display: flex;
+    background: var(--panel);
+    border-radius: 10px;
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+    overflow: hidden;
+  }
+
+  .zoom button {
+    min-width: 44px;
+    height: 40px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 1.1rem;
+    cursor: pointer;
+  }
+
+  .zoom button:hover {
+    background: rgb(255 255 255 / 0.06);
+  }
+
+  .zoom .percent {
+    min-width: 64px;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+</style>

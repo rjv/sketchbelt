@@ -1,19 +1,39 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import PhotoCanvas from './components/PhotoCanvas.svelte'
+  import EditorCanvas from './components/EditorCanvas.svelte'
+  import LayersPanel from './components/LayersPanel.svelte'
+  import Toolbar from './components/Toolbar.svelte'
+  import { editor } from './lib/editor.svelte'
   import { firstImageFile, loadPhoto, PhotoLoadError } from './lib/photo/loadPhoto'
 
-  let photo: HTMLCanvasElement | null = $state(null)
   let error: string | null = $state(null)
   let loading = $state(false)
   let dragDepth = $state(0)
+  /** Phone layout only: whether the layers bottom sheet is open. */
+  let layersOpen = $state(false)
   let fileInput: HTMLInputElement
 
+  const toast = $derived(error ?? editor.message)
+
+  // Hide informational messages after a few seconds.
+  $effect(() => {
+    if (!editor.message) return
+    const t = setTimeout(() => (editor.message = null), 3000)
+    return () => clearTimeout(t)
+  })
+
+  function dismissToast() {
+    error = null
+    editor.message = null
+  }
+
   async function open(file: File) {
+    if (editor.hasShapes() && !confirm('Start over with a new photo? Your shapes will be cleared.')) return
     error = null
     loading = true
     try {
-      photo = await loadPhoto(file)
+      editor.setPhoto(await loadPhoto(file))
+      layersOpen = false
     } catch (e) {
       error = e instanceof PhotoLoadError ? e.message : "Couldn't open that photo."
     } finally {
@@ -37,6 +57,44 @@
     return Array.from(e.dataTransfer?.types ?? []).includes('Files')
   }
 
+  function isTyping(target: EventTarget | null) {
+    return (
+      target instanceof HTMLElement &&
+      (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+    )
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (!editor.photo || isTyping(e.target)) return
+    const mod = e.metaKey || e.ctrlKey
+    const key = e.key.toLowerCase()
+
+    if (mod && key === 'z') {
+      e.preventDefault()
+      if (e.shiftKey) editor.redo()
+      else editor.undo()
+    } else if (mod && key === 'y') {
+      e.preventDefault()
+      editor.redo()
+    } else if (mod || e.altKey) {
+      return
+    } else if (e.key === 'Enter') {
+      if (editor.draft.length) editor.closeDraft()
+    } else if (e.key === 'Escape') {
+      if (editor.pickingLayerId) editor.cancelPicking()
+      else editor.cancelDraft()
+    } else if (e.key === 'Backspace' || e.key === 'Delete') {
+      if (editor.draft.length) {
+        e.preventDefault()
+        editor.undo()
+      }
+    } else if (key === 'p') {
+      editor.setTool('polygon')
+    } else if (key === 'h') {
+      editor.setTool('hand')
+    }
+  }
+
   onMount(() => {
     const onDragEnter = (e: DragEvent) => {
       if (!hasFiles(e)) return
@@ -58,6 +116,7 @@
       else error = "That file isn't an image."
     }
     const onPaste = (e: ClipboardEvent) => {
+      if (isTyping(e.target)) return
       const file = firstImageFile(e.clipboardData)
       if (file) {
         e.preventDefault()
@@ -72,6 +131,7 @@
     window.addEventListener('dragleave', onDragLeave)
     window.addEventListener('drop', onDrop)
     window.addEventListener('paste', onPaste)
+    window.addEventListener('keydown', onKeyDown)
     document.addEventListener('gesturestart', blockPageZoom)
     return () => {
       window.removeEventListener('dragenter', onDragEnter)
@@ -79,33 +139,28 @@
       window.removeEventListener('dragleave', onDragLeave)
       window.removeEventListener('drop', onDrop)
       window.removeEventListener('paste', onPaste)
+      window.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('gesturestart', blockPageZoom)
     }
   })
 </script>
 
-<input
-  bind:this={fileInput}
-  type="file"
-  accept="image/*"
-  hidden
-  onchange={onFileChosen}
-/>
+<input bind:this={fileInput} type="file" accept="image/*" hidden onchange={onFileChosen} />
 
-<div class="app">
+<div class="app" class:editing={editor.photo !== null}>
   <header>
     <div class="brand">
       <img src="./favicon.svg" alt="" width="22" height="22" />
       <span>Sketchbelt</span>
     </div>
-    {#if photo}
+    {#if editor.photo}
       <button type="button" class="secondary" onclick={choose} disabled={loading}>New photo</button>
     {/if}
   </header>
 
   <main>
-    {#if photo}
-      <PhotoCanvas {photo} />
+    {#if editor.photo}
+      <EditorCanvas photo={editor.photo} />
     {:else}
       <div class="empty">
         <img src="./favicon.svg" alt="" width="64" height="64" />
@@ -122,24 +177,40 @@
       <div class="drop-overlay">Drop to open</div>
     {/if}
 
-    {#if error}
-      <div class="toast" role="alert">
-        <span>{error}</span>
-        <button type="button" onclick={() => (error = null)} aria-label="Dismiss">×</button>
+    {#if toast}
+      <div class="toast" class:error={error !== null} role="alert">
+        <span>{toast}</span>
+        <button type="button" onclick={dismissToast} aria-label="Dismiss">×</button>
       </div>
     {/if}
   </main>
+
+  {#if editor.photo}
+    <div class="tools">
+      <Toolbar bind:layersOpen />
+    </div>
+    <aside class="layers" class:open={layersOpen}>
+      <LayersPanel onclose={() => (layersOpen = false)} onpick={() => (layersOpen = false)} />
+    </aside>
+  {/if}
 </div>
 
 <style>
+  /* Phone (portrait): header, canvas, bottom toolbar; layers slide up as a sheet. */
   .app {
+    position: relative;
     height: 100%;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'header'
+      'main'
+      'tools';
   }
 
   header {
-    flex: none;
+    grid-area: header;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -158,9 +229,60 @@
   }
 
   main {
+    grid-area: main;
     position: relative;
-    flex: 1;
     min-height: 0;
+  }
+
+  .tools {
+    grid-area: tools;
+  }
+
+  .layers {
+    display: none;
+  }
+
+  .layers.open {
+    display: block;
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(61px + env(safe-area-inset-bottom));
+    height: min(55%, 420px);
+    border-top-left-radius: 14px;
+    border-top-right-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 -6px 24px rgb(0 0 0 / 0.4);
+    z-index: 5;
+  }
+
+  /* Laptop, tablet and phone landscape: tool rail left, canvas, layers right. */
+  @media (min-width: 768px), (orientation: landscape) and (min-width: 560px) {
+    .app.editing {
+      grid-template-columns: auto minmax(0, 1fr) clamp(240px, 26vw, 320px);
+      grid-template-rows: auto minmax(0, 1fr);
+      grid-template-areas:
+        'header header header'
+        'tools main layers';
+    }
+
+    .layers,
+    .layers.open {
+      grid-area: layers;
+      display: block;
+      position: static;
+      height: auto;
+      min-height: 0;
+      border-radius: 0;
+      box-shadow: none;
+      border-left: 1px solid rgb(255 255 255 / 0.06);
+      padding-right: env(safe-area-inset-right);
+      background: var(--panel);
+    }
+
+    .layers :global(.close) {
+      display: none;
+    }
   }
 
   .empty {
@@ -233,21 +355,27 @@
     background: rgb(30 31 34 / 0.85);
     font-size: 1.25rem;
     pointer-events: none;
+    z-index: 10;
   }
 
   .toast {
     position: absolute;
     left: 50%;
-    bottom: calc(16px + env(safe-area-inset-bottom));
+    bottom: 64px;
     transform: translateX(-50%);
     display: flex;
     align-items: center;
     gap: 0.75rem;
     max-width: calc(100% - 24px);
     padding: 0.6rem 0.6rem 0.6rem 1rem;
-    background: #5a2a2a;
+    background: #3a3c42;
     border-radius: 10px;
     box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+    z-index: 10;
+  }
+
+  .toast.error {
+    background: #5a2a2a;
   }
 
   .toast button {

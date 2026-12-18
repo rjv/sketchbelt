@@ -16,7 +16,7 @@ A browser app for sketching practice. Load a photo, block in its broad shapes as
 ## Layers (color groups)
 
 - A layer is a **color group**: one flat fill color, any number of shapes.
-- Color is set with an **eyedropper** on the photo and can be adjusted by hand.
+- Color is set with an **eyedropper** on the photo and can be adjusted by hand. Adding a layer goes straight into picking its color from the photo (cancellable).
 - No hard limit on the number of layers; the current count is shown.
 - Layer operations: create, rename, delete, reorder, show/hide, per-layer opacity.
 - Layers stack in list order: higher layers cover lower ones.
@@ -61,6 +61,7 @@ All shapes are polygons with **straight edges only**. No snapping between shapes
 ## Input and layout
 
 - **Input:** one finger or a mouse drag uses the current tool. Two fingers always pinch-zoom and pan. On a laptop, two-finger scroll (or the mouse wheel) pans, trackpad pinch or Cmd/Ctrl+scroll zooms, and space+drag pans. Drawing tools never pan.
+- **Move view tool:** a hand tool where one finger or mouse drag pans, for when two fingers or space+drag are awkward.
 - **Undo/redo:** always-visible buttons, plus Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z. Covers changes to shapes, points, and layers.
 - **Phone (portrait):** full-screen canvas, slim bottom tool bar, and a bottom sheet for layers and settings.
 - **Laptop / phone landscape:** tools on the left, canvas in the middle, layers panel on the right (compact on a phone).

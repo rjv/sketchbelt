@@ -1,0 +1,97 @@
+import type { Point } from '../view/viewport'
+
+export interface Shape {
+  id: string
+  /** Corners in photo pixels, clockwise. */
+  points: Point[]
+}
+
+/** A colour group: every shape on a layer shares its colour. */
+export interface Layer {
+  id: string
+  name: string
+  /** #rrggbb */
+  color: string
+  /** 0..1 */
+  opacity: number
+  visible: boolean
+  shapes: Shape[]
+}
+
+/** The editable document. Layers are stored bottom to top: the last one is drawn on top. */
+export interface Doc {
+  layers: Layer[]
+}
+
+export type LayerPatch = Partial<Pick<Layer, 'name' | 'color' | 'opacity' | 'visible'>>
+
+export const DEFAULT_OPACITY = 0.85
+
+/** Muted starting colours for new layers, until one is picked from the photo. */
+const STARTER_COLORS = ['#8a6f5a', '#5f7f6e', '#6b7a99', '#a1864f', '#8c5f73', '#5d8a8a']
+
+export function emptyDoc(): Doc {
+  return { layers: [] }
+}
+
+export function starterColor(index: number): string {
+  return STARTER_COLORS[index % STARTER_COLORS.length]
+}
+
+/** "Layer n", one higher than any existing "Layer n" name. */
+export function nextLayerName(doc: Doc): string {
+  let max = 0
+  for (const layer of doc.layers) {
+    const m = /^Layer (\d+)$/.exec(layer.name)
+    if (m) max = Math.max(max, Number(m[1]))
+  }
+  return `Layer ${Math.max(max, doc.layers.length) + 1}`
+}
+
+export function findLayer(doc: Doc, id: string | null): Layer | undefined {
+  return id === null ? undefined : doc.layers.find((l) => l.id === id)
+}
+
+/** Add a layer on top of the others. */
+export function addLayer(doc: Doc, layer: Pick<Layer, 'id' | 'name' | 'color'>): Doc {
+  const full: Layer = { ...layer, opacity: DEFAULT_OPACITY, visible: true, shapes: [] }
+  return { ...doc, layers: [...doc.layers, full] }
+}
+
+function mapLayer(doc: Doc, id: string, fn: (layer: Layer) => Layer): Doc {
+  let changed = false
+  const layers = doc.layers.map((l) => {
+    if (l.id !== id) return l
+    const next = fn(l)
+    if (next !== l) changed = true
+    return next
+  })
+  return changed ? { ...doc, layers } : doc
+}
+
+/** Change a layer's settings. Returns the same doc when nothing actually changes. */
+export function updateLayer(doc: Doc, id: string, patch: LayerPatch): Doc {
+  return mapLayer(doc, id, (l) => {
+    const same = (Object.keys(patch) as (keyof LayerPatch)[]).every((k) => l[k] === patch[k])
+    return same ? l : { ...l, ...patch }
+  })
+}
+
+export function removeLayer(doc: Doc, id: string): Doc {
+  const layers = doc.layers.filter((l) => l.id !== id)
+  return layers.length === doc.layers.length ? doc : { ...doc, layers }
+}
+
+/** Move a layer up (+1, towards the top) or down (-1). No-op at the ends. */
+export function moveLayer(doc: Doc, id: string, delta: 1 | -1): Doc {
+  const from = doc.layers.findIndex((l) => l.id === id)
+  const to = from + delta
+  if (from < 0 || to < 0 || to >= doc.layers.length) return doc
+  const layers = [...doc.layers]
+  ;[layers[from], layers[to]] = [layers[to], layers[from]]
+  return { ...doc, layers }
+}
+
+export function addShape(doc: Doc, layerId: string, shape: Shape): Doc {
+  return mapLayer(doc, layerId, (l) => ({ ...l, shapes: [...l.shapes, shape] }))
+}

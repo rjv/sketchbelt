@@ -1,0 +1,191 @@
+import { rgbToHex } from './color'
+import {
+  addLayer,
+  addShape,
+  emptyDoc,
+  findLayer,
+  moveLayer,
+  nextLayerName,
+  removeLayer,
+  starterColor,
+  updateLayer,
+  type Doc,
+  type LayerPatch,
+} from './doc/model'
+import { commit, createHistory, endMerge, redo, undo, type History } from './doc/history'
+import { cleanPolygon, isValidPolygon } from './geometry/polygon'
+import { newId } from './ids'
+import { averageColor } from './photo/sampleColor'
+import type { Point } from './view/viewport'
+
+/** "hand" pans with one finger or the mouse; "polygon" places corners. */
+export type Tool = 'hand' | 'polygon'
+
+/** All editing state, shared by the canvas and the panels. */
+class Editor {
+  photo = $state.raw<HTMLCanvasElement | null>(null)
+  /** Pixels of the photo, for the eyedropper (and later the magic wand). */
+  private pixels: ImageData | null = null
+
+  history = $state.raw<History<Doc>>(createHistory(emptyDoc()))
+  activeLayerId = $state<string | null>(null)
+  tool = $state<Tool>('polygon')
+  /** Corners of the polygon being drawn, in photo pixels. Not part of undo history. */
+  draft = $state.raw<Point[]>([])
+  /** The layer waiting for its colour to be picked from the photo, if any. */
+  pickingLayerId = $state<string | null>(null)
+  outlines = $state(true)
+  /** A short message for the user, e.g. why a tap did nothing. */
+  message = $state<string | null>(null)
+
+  doc = $derived(this.history.present)
+  activeLayer = $derived(findLayer(this.history.present, this.activeLayerId) ?? null)
+  pickingLayer = $derived(findLayer(this.history.present, this.pickingLayerId) ?? null)
+  canUndo = $derived(this.draft.length > 0 || this.history.past.length > 0)
+  canRedo = $derived(this.draft.length === 0 && this.history.future.length > 0)
+
+  // --- Photo ---------------------------------------------------------------
+
+  /** Load a new photo and start over with an empty document. */
+  setPhoto(photo: HTMLCanvasElement) {
+    this.photo = photo
+    const ctx = photo.getContext('2d', { willReadFrequently: true })
+    this.pixels = ctx ? ctx.getImageData(0, 0, photo.width, photo.height) : null
+    this.history = createHistory(emptyDoc())
+    this.activeLayerId = null
+    this.draft = []
+    this.pickingLayerId = null
+  }
+
+  hasShapes(): boolean {
+    return this.doc.layers.some((l) => l.shapes.length > 0)
+  }
+
+  /** Average colour around a photo point, as #rrggbb; null outside the photo. */
+  sampleColor(at: Point, radius: number): string | null {
+    if (!this.pixels) return null
+    const rgb = averageColor(this.pixels, at.x, at.y, radius)
+    return rgb ? rgbToHex(rgb) : null
+  }
+
+  // --- History -------------------------------------------------------------
+
+  private change(next: Doc, mergeKey: string | null = null) {
+    this.history = commit(this.history, next, mergeKey)
+    this.afterDocChange()
+  }
+
+  /** Keep the active and picking layers pointing at layers that exist. */
+  private afterDocChange() {
+    const layers = this.history.present.layers
+    if (!layers.some((l) => l.id === this.activeLayerId)) {
+      this.activeLayerId = layers.length ? layers[layers.length - 1].id : null
+    }
+    if (this.pickingLayerId && !layers.some((l) => l.id === this.pickingLayerId)) {
+      this.pickingLayerId = null
+    }
+  }
+
+  /** End a run of merged changes, e.g. when a slider is released. */
+  endChange() {
+    this.history = endMerge(this.history)
+  }
+
+  /** While drawing a polygon, undo removes its last corner; otherwise it undoes the last change. */
+  undo() {
+    if (this.draft.length > 0) {
+      this.draft = this.draft.slice(0, -1)
+      return
+    }
+    this.history = undo(this.history)
+    this.afterDocChange()
+  }
+
+  redo() {
+    if (this.draft.length > 0) return
+    this.history = redo(this.history)
+    this.afterDocChange()
+  }
+
+  // --- Layers --------------------------------------------------------------
+
+  /** Add a layer on top, make it active, and ask for its colour to be picked from the photo. */
+  addLayer() {
+    const id = newId()
+    const doc = this.doc
+    this.change(addLayer(doc, { id, name: nextLayerName(doc), color: starterColor(doc.layers.length) }))
+    this.activeLayerId = id
+    if (this.photo) this.pickingLayerId = id
+  }
+
+  selectLayer(id: string) {
+    this.activeLayerId = id
+  }
+
+  updateLayer(id: string, patch: LayerPatch, mergeKey: string | null = null) {
+    this.change(updateLayer(this.doc, id, patch), mergeKey)
+  }
+
+  moveLayer(id: string, delta: 1 | -1) {
+    this.change(moveLayer(this.doc, id, delta))
+  }
+
+  deleteLayer(id: string) {
+    this.change(removeLayer(this.doc, id))
+  }
+
+  startPicking(id: string) {
+    this.activeLayerId = id
+    this.pickingLayerId = id
+    this.draft = []
+  }
+
+  cancelPicking() {
+    this.pickingLayerId = null
+  }
+
+  /** Finish picking: set the waiting layer's colour. */
+  pickColor(color: string) {
+    const id = this.pickingLayerId
+    if (!id) return
+    this.pickingLayerId = null
+    this.updateLayer(id, { color })
+  }
+
+  // --- Polygon tool --------------------------------------------------------
+
+  addDraftPoint(p: Point) {
+    if (!this.activeLayer) {
+      this.message = 'Add a layer first.'
+      return
+    }
+    this.draft = [...this.draft, p]
+  }
+
+  /** Close the polygon being drawn and add it to the active layer. Returns whether it was added. */
+  closeDraft(): boolean {
+    const layer = this.activeLayer
+    const points = cleanPolygon(this.draft)
+    if (!layer || !isValidPolygon(points)) {
+      if (this.draft.length >= 3) this.message = 'That shape has no area. Spread the corners out.'
+      return false
+    }
+    let doc = addShape(this.doc, layer.id, { id: newId(), points })
+    // A new shape on a hidden layer would vanish, so show the layer.
+    if (!layer.visible) doc = updateLayer(doc, layer.id, { visible: true })
+    this.change(doc)
+    this.draft = []
+    return true
+  }
+
+  cancelDraft() {
+    this.draft = []
+  }
+
+  setTool(tool: Tool) {
+    this.tool = tool
+    this.draft = []
+  }
+}
+
+export const editor = new Editor()
