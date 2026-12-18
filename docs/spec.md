@@ -60,7 +60,7 @@ All shapes are polygons with **straight edges only**. No snapping between shapes
 
 ## Input and layout
 
-- **Input:** one finger or a mouse drag uses the current tool. Two fingers always pinch-zoom and pan; on a laptop, the scroll wheel and space+drag do the same. Drawing tools never pan.
+- **Input:** one finger or a mouse drag uses the current tool. Two fingers always pinch-zoom and pan. On a laptop, two-finger scroll (or the mouse wheel) pans, trackpad pinch or Cmd/Ctrl+scroll zooms, and space+drag pans. Drawing tools never pan.
 - **Undo/redo:** always-visible buttons, plus Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z. Covers changes to shapes, points, and layers.
 - **Phone (portrait):** full-screen canvas, slim bottom tool bar, and a bottom sheet for layers and settings.
 - **Laptop / phone landscape:** tools on the left, canvas in the middle, layers panel on the right (compact on a phone).
