@@ -1,0 +1,29 @@
+:root {
+  --frame: #1e1f22;
+  --panel: #2a2b2f;
+  --text: #e6e3dc;
+  --muted: #9a978f;
+  --paper: #f1ede4;
+
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  line-height: 1.4;
+  color: var(--text);
+  background: var(--frame);
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overscroll-behavior: none;
+}
