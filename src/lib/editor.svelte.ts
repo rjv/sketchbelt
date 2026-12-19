@@ -4,9 +4,13 @@ import {
   addShape,
   emptyDoc,
   findLayer,
+  findShape,
   moveLayer,
+  moveShape,
+  moveShapeToLayer,
   nextLayerName,
   removeLayer,
+  removeShape,
   starterColor,
   updateLayer,
   type Doc,
@@ -27,6 +31,8 @@ class Editor {
 
   history = $state.raw<History<Doc>>(createHistory(emptyDoc()))
   activeLayerId = $state<string | null>(null)
+  /** The selected shape. It's always on the active layer, and that layer is visible. */
+  selectedShapeId = $state<string | null>(null)
   tool = $state<Tool>('polygon')
   /** Corners of the polygon being drawn, in photo pixels. Not part of undo history. */
   draft = $state.raw<Point[]>([])
@@ -39,6 +45,7 @@ class Editor {
   doc = $derived(this.history.present)
   activeLayer = $derived(findLayer(this.history.present, this.activeLayerId) ?? null)
   pickingLayer = $derived(findLayer(this.history.present, this.pickingLayerId) ?? null)
+  selectedShape = $derived(findShape(this.history.present, this.selectedShapeId)?.shape ?? null)
   canUndo = $derived(this.draft.length > 0 || this.history.past.length > 0)
   canRedo = $derived(this.draft.length === 0 && this.history.future.length > 0)
 
@@ -51,6 +58,7 @@ class Editor {
     this.pixels = ctx ? ctx.getImageData(0, 0, photo.width, photo.height) : null
     this.history = createHistory(emptyDoc())
     this.activeLayerId = null
+    this.selectedShapeId = null
     this.draft = []
     this.pickingLayerId = null
   }
@@ -95,9 +103,12 @@ class Editor {
     this.afterDocChange()
   }
 
-  /** Keep the active and picking layers pointing at layers that exist. */
+  /** Keep the selection and the active and picking layers pointing at things that exist. */
   private afterDocChange() {
     const layers = this.history.present.layers
+    const selected = findShape(this.history.present, this.selectedShapeId)
+    if (selected?.layer.visible) this.activeLayerId = selected.layer.id
+    else this.selectedShapeId = null
     if (!layers.some((l) => l.id === this.activeLayerId)) {
       this.activeLayerId = layers.length ? layers[layers.length - 1].id : null
     }
@@ -134,11 +145,12 @@ class Editor {
     const id = newId()
     const doc = this.doc
     this.change(addLayer(doc, { id, name: nextLayerName(doc), color: starterColor(doc.layers.length) }))
-    this.activeLayerId = id
+    this.selectLayer(id)
     if (this.photo) this.pickingLayerId = id
   }
 
   selectLayer(id: string) {
+    if (id !== this.activeLayerId) this.selectedShapeId = null
     this.activeLayerId = id
   }
 
@@ -155,7 +167,7 @@ class Editor {
   }
 
   startPicking(id: string) {
-    this.activeLayerId = id
+    this.selectLayer(id)
     this.pickingLayerId = id
     this.draft = []
   }
@@ -170,6 +182,30 @@ class Editor {
     if (!id) return
     this.pickingLayerId = null
     this.updateLayer(id, { color })
+  }
+
+  // --- Selected shape ------------------------------------------------------
+
+  /** Select a shape and switch to its layer; null deselects. */
+  selectShape(id: string | null) {
+    const found = findShape(this.doc, id)
+    this.selectedShapeId = found ? found.shape.id : null
+    if (found) this.activeLayerId = found.layer.id
+  }
+
+  moveSelected(dx: number, dy: number) {
+    if (!this.selectedShapeId || !this.photo) return
+    this.change(moveShape(this.doc, this.selectedShapeId, dx, dy, this.photo))
+  }
+
+  deleteSelected() {
+    if (this.selectedShapeId) this.change(removeShape(this.doc, this.selectedShapeId))
+  }
+
+  /** Move the selected shape to another layer, showing that layer if it's hidden. */
+  moveSelectedToLayer(layerId: string) {
+    if (!this.selectedShapeId) return
+    this.change(updateLayer(moveShapeToLayer(this.doc, this.selectedShapeId, layerId), layerId, { visible: true }))
   }
 
   // --- Polygon tool --------------------------------------------------------
@@ -205,6 +241,8 @@ class Editor {
   setTool(tool: Tool) {
     this.tool = tool
     this.draft = []
+    // Keep the selection while moving the view, but not while drawing.
+    if (tool === 'polygon') this.selectedShapeId = null
   }
 }
 

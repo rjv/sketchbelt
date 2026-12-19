@@ -37,8 +37,8 @@ All shapes are polygons with **straight edges only**. No snapping between shapes
 
 ## Shape operations
 
-- **Select:** tap a shape. Tapping a shape on another layer selects it and switches to that layer.
-- **Move:** drag the selected shape.
+- **Select:** tap a shape. Tapping a shape on another layer selects it and switches to that layer. Tapping empty space deselects. Where shapes overlap, the topmost visible one is selected.
+- **Move:** drag the selected shape. It stops at the photo's edges.
 - **Delete:** button, plus Backspace/Delete on a laptop.
 - **Move to another layer.**
 - Not included: duplicate, union/subtract, rotate, scale.

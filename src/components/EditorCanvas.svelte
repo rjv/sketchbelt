@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { inkFor } from '../lib/color'
-  import type { Layer } from '../lib/doc/model'
+  import { moveShape, shapeAt, type Layer } from '../lib/doc/model'
   import { editor } from '../lib/editor.svelte'
-  import { distance } from '../lib/geometry/polygon'
+  import { containsPoint, distance, distanceToOutline } from '../lib/geometry/polygon'
   import {
     fitView,
     keepInView,
@@ -41,9 +41,11 @@
    * pan: one pointer moving the view; pinch: two pointers zooming and panning;
    * place: a polygon corner following the pointer until release;
    * pick: the eyedropper sampling under the pointer until release;
+   * press: a press with the select tool that may become a tap or a drag;
+   * drag: the selected shape following the pointer until release;
    * idle: ignoring pointers until all are lifted (e.g. after a pinch).
    */
-  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'pick' | 'idle'
+  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'pick' | 'press' | 'drag' | 'idle'
   let mode: Mode = $state('none')
   const pointers = new Map<number, Point>()
   let pointerType = 'mouse'
@@ -55,10 +57,20 @@
   /** Eyedropper preview: screen point and colour under it. */
   let pickPreview: { at: Point; color: string } | null = null
   let spaceHeld = $state(false)
+  /** Where a select-tool press started, and whether it was on the selected shape. */
+  let press: { at: Point; onSelected: boolean } | null = null
+  /** How far the selected shape has been dragged, in photo pixels. Applied on release. */
+  let dragOffset: Point | null = null
+  /** What a mouse is over while the select tool is idle. */
+  let over: 'nothing' | 'shape' | 'selected' = $state('nothing')
 
   const cursor = $derived.by(() => {
     if (mode === 'pan') return 'grabbing'
     if (spaceHeld || (editor.tool === 'hand' && !editor.pickingLayerId)) return 'grab'
+    if (mode === 'drag') return 'move'
+    if (editor.tool === 'select' && !editor.pickingLayerId) {
+      return over === 'selected' ? 'move' : over === 'shape' ? 'pointer' : 'default'
+    }
     return 'crosshair'
   })
 
@@ -74,6 +86,7 @@
     void editor.doc
     void editor.draft
     void editor.activeLayerId
+    void editor.selectedShapeId
     void editor.outlines
     void editor.pickingLayerId
     requestDraw()
@@ -127,7 +140,10 @@
 
     // Layers bottom to top. Each layer fills as one path so its overlapping
     // shapes merge into a single flat colour.
-    for (const layer of editor.doc.layers) {
+    const selectedId = editor.selectedShapeId
+    const doc =
+      dragOffset && selectedId ? moveShape(editor.doc, selectedId, dragOffset.x, dragOffset.y, photoSize) : editor.doc
+    for (const layer of doc.layers) {
       if (!layer.visible || layer.shapes.length === 0) continue
       const path = layerPath(layer)
       ctx.globalAlpha = layer.opacity
@@ -142,11 +158,19 @@
     }
 
     // The active layer's shapes are always outlined, on top of everything.
-    const active = editor.activeLayer
+    const active = doc.layers.find((l) => l.id === editor.activeLayerId)
     if (active && active.visible && active.shapes.length > 0) {
       ctx.lineWidth = 2 * px
       ctx.strokeStyle = ACCENT
       ctx.stroke(layerPath(active))
+    }
+
+    // The selected shape gets a heavier outline and shows its corners.
+    const selected = active?.shapes.find((s) => s.id === selectedId)
+    if (active && selected) {
+      ctx.lineWidth = 3.5 * px
+      ctx.stroke(layerPath({ ...active, shapes: [selected] }))
+      for (const p of selected.points) dot(p, 5 * px, '#ffffff', px)
     }
 
     drawDraft(px)
@@ -397,6 +421,29 @@
     requestDraw()
   }
 
+  /** How far from a shape's edge still counts as touching it, in photo pixels. */
+  function hitTolerance() {
+    return (pointerType === 'mouse' ? 4 : 14) / view.scale
+  }
+
+  function onSelectedShape(p: Point): boolean {
+    const points = editor.selectedShape?.points
+    return !!points && (containsPoint(points, p) || distanceToOutline(points, p) <= hitTolerance())
+  }
+
+  function updateOver(screen: Point) {
+    const p = screenToWorld(view, screen)
+    over = onSelectedShape(p) ? 'selected' : shapeAt(editor.doc, p, hitTolerance()) ? 'shape' : 'nothing'
+  }
+
+  /** Forget the gesture in progress without applying it. */
+  function cancelGesture() {
+    candidate = null
+    pickPreview = null
+    press = null
+    dragOffset = null
+  }
+
   function onPointerDown(e: PointerEvent) {
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return
     e.preventDefault()
@@ -410,8 +457,7 @@
     if (pointers.size === 2) {
       // A second finger turns any one-finger action into a pinch; nothing gets placed.
       mode = 'pinch'
-      candidate = null
-      pickPreview = null
+      cancelGesture()
       requestDraw()
       return
     }
@@ -422,6 +468,9 @@
     } else if (editor.pickingLayerId) {
       mode = 'pick'
       samplePick(p)
+    } else if (editor.tool === 'select') {
+      mode = 'press'
+      press = { at: p, onSelected: onSelectedShape(screenToWorld(view, p)) }
     } else if (editor.tool === 'polygon') {
       if (!editor.activeLayer) {
         editor.message = 'Add a layer first.'
@@ -439,7 +488,10 @@
     if (e.pointerType === 'mouse') {
       pointerType = 'mouse'
       hover = p
-      if (mode === 'none') requestDraw()
+      if (mode === 'none') {
+        if (editor.tool === 'select') updateOver(p)
+        requestDraw()
+      }
     }
 
     const prev = pointers.get(e.pointerId)
@@ -466,6 +518,15 @@
       requestDraw()
     } else if (mode === 'pick') {
       samplePick(p)
+    } else if (press && (mode === 'press' || mode === 'drag')) {
+      if (mode === 'press' && distance(press.at, p) > (pointerType === 'mouse' ? 3 : 8)) {
+        // Only the selected shape can be dragged; any other drag does nothing.
+        mode = press.onSelected ? 'drag' : 'idle'
+      }
+      if (mode === 'drag') {
+        dragOffset = { x: (p.x - press.at.x) / view.scale, y: (p.y - press.at.y) / view.scale }
+        requestDraw()
+      }
     }
   }
 
@@ -481,7 +542,14 @@
     } else if (mode === 'pick') {
       if (pickPreview) editor.pickColor(pickPreview.color)
       pickPreview = null
+    } else if (mode === 'press') {
+      editor.selectShape(shapeAt(editor.doc, screenToWorld(view, p), hitTolerance())?.shape.id ?? null)
+    } else if (mode === 'drag' && dragOffset) {
+      editor.moveSelected(dragOffset.x, dragOffset.y)
     }
+    press = null
+    dragOffset = null
+    if (e.pointerType === 'mouse' && editor.tool === 'select') updateOver(p)
 
     // After a pinch, ignore the remaining finger until it lifts too.
     mode = pointers.size === 0 ? 'none' : 'idle'
@@ -490,8 +558,7 @@
 
   function onPointerCancel(e: PointerEvent) {
     pointers.delete(e.pointerId)
-    candidate = null
-    pickPreview = null
+    cancelGesture()
     mode = pointers.size === 0 ? 'none' : 'idle'
     requestDraw()
   }
@@ -572,6 +639,20 @@
     }
   }
 
+  // --- Selected shape controls ---------------------------------------------
+
+  /** Top layer first, matching the layers panel. */
+  const otherLayers = $derived(editor.doc.layers.filter((l) => l.id !== editor.activeLayerId).reverse())
+
+  function moveToLayer(e: Event) {
+    const select = e.currentTarget as HTMLSelectElement
+    const id = select.value
+    select.value = ''
+    // Give the keyboard back to the canvas shortcuts.
+    select.blur()
+    if (id) editor.moveSelectedToLayer(id)
+  }
+
   // --- Setup ---------------------------------------------------------------
 
   onMount(() => {
@@ -642,6 +723,17 @@
         Done
       </button>
     </div>
+  {:else if editor.selectedShape}
+    <div class="banner">
+      <select aria-label="Move shape to another layer" disabled={editor.doc.layers.length < 2} onchange={moveToLayer}>
+        <option value="" selected>Move to layer…</option>
+        {#each otherLayers as layer (layer.id)}
+          <option value={layer.id}>{layer.name}</option>
+        {/each}
+      </select>
+      <button type="button" class="danger" aria-label="Delete shape" onclick={() => editor.deleteSelected()}>Delete</button>
+      <button type="button" onclick={() => editor.selectShape(null)} aria-label="Deselect shape">×</button>
+    </div>
   {/if}
 
   <div class="zoom" role="toolbar" aria-label="Zoom">
@@ -701,7 +793,8 @@
     white-space: nowrap;
   }
 
-  .banner button {
+  .banner button,
+  .banner select {
     flex: none;
     min-height: 36px;
     padding: 0 0.9rem;
@@ -719,7 +812,27 @@
     font-weight: 600;
   }
 
-  .banner button:disabled {
+  .banner select {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 11rem;
+    /* Safari ignores min-height on its native menu button, so draw our own with a caret. */
+    appearance: none;
+    padding-right: 1.9rem;
+    background: rgb(255 255 255 / 0.08)
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%23e6e3dc' stroke-width='1.75'%3E%3Cpath d='m1 1.5 5 5 5-5'/%3E%3C/svg%3E")
+      no-repeat right 0.7rem center;
+    text-overflow: ellipsis;
+    /* Smaller text makes iOS zoom the page on focus. */
+    font-size: 1rem;
+  }
+
+  .banner .danger {
+    color: #ff9b9b;
+  }
+
+  .banner button:disabled,
+  .banner select:disabled {
     opacity: 0.45;
     cursor: default;
   }

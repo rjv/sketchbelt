@@ -6,6 +6,12 @@
 
   const tools: { id: Tool; label: string; key: string; icon: string }[] = [
     {
+      id: 'select',
+      label: 'Select',
+      key: 'V',
+      icon: 'M6 3 L19 12 L12.5 13.5 L9 19.5 Z',
+    },
+    {
       id: 'polygon',
       label: 'Polygon',
       key: 'P',
@@ -86,9 +92,9 @@
     align-items: center;
     justify-content: center;
     gap: 2px;
-    min-width: 56px;
+    min-width: clamp(44px, 14vw, 56px);
     height: 48px;
-    padding: 0 6px;
+    padding: 0 2px;
     border: 0;
     border-radius: 8px;
     background: transparent;
@@ -124,6 +130,7 @@
 
   .label {
     font-size: 0.68rem;
+    white-space: nowrap;
   }
 
   .badge {

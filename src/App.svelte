@@ -104,12 +104,18 @@
       if (editor.draft.length) editor.closeDraft()
     } else if (e.key === 'Escape') {
       if (editor.pickingLayerId) editor.cancelPicking()
-      else editor.cancelDraft()
+      else if (editor.draft.length) editor.cancelDraft()
+      else editor.selectShape(null)
     } else if (e.key === 'Backspace' || e.key === 'Delete') {
       if (editor.draft.length) {
         e.preventDefault()
         editor.undo()
+      } else if (editor.selectedShapeId && !editor.pickingLayerId) {
+        e.preventDefault()
+        editor.deleteSelected()
       }
+    } else if (key === 'v') {
+      editor.setTool('select')
     } else if (key === 'p') {
       editor.setTool('polygon')
     } else if (key === 'h') {

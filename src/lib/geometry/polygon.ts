@@ -36,3 +36,31 @@ export function cleanPolygon(points: readonly Point[], epsilon = 0.5): Point[] {
 export function isValidPolygon(points: readonly Point[], minArea = 1): boolean {
   return points.length >= 3 && Math.abs(signedArea(points)) >= minArea
 }
+
+/** Whether a point is inside a polygon, by the nonzero winding rule (the same one the canvas fills with). */
+export function containsPoint(points: readonly Point[], p: Point): boolean {
+  let winding = 0
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i]
+    const b = points[(i + 1) % points.length]
+    const side = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y)
+    if (a.y <= p.y && b.y > p.y && side > 0) winding++
+    else if (a.y > p.y && b.y <= p.y && side < 0) winding--
+  }
+  return winding !== 0
+}
+
+/** Distance from a point to the nearest edge of a polygon. */
+export function distanceToOutline(points: readonly Point[], p: Point): number {
+  let nearest = Infinity
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i]
+    const b = points[(i + 1) % points.length]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const length2 = dx * dx + dy * dy
+    const t = length2 === 0 ? 0 : Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length2))
+    nearest = Math.min(nearest, distance(p, { x: a.x + t * dx, y: a.y + t * dy }))
+  }
+  return nearest
+}

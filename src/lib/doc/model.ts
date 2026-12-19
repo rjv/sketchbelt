@@ -1,4 +1,5 @@
-import type { Point } from '../view/viewport'
+import { containsPoint, distanceToOutline } from '../geometry/polygon'
+import type { Point, Size } from '../view/viewport'
 
 export interface Shape {
   id: string
@@ -94,4 +95,70 @@ export function moveLayer(doc: Doc, id: string, delta: 1 | -1): Doc {
 
 export function addShape(doc: Doc, layerId: string, shape: Shape): Doc {
   return mapLayer(doc, layerId, (l) => ({ ...l, shapes: [...l.shapes, shape] }))
+}
+
+export interface ShapeRef {
+  layer: Layer
+  shape: Shape
+}
+
+export function findShape(doc: Doc, id: string | null): ShapeRef | undefined {
+  if (id === null) return undefined
+  for (const layer of doc.layers) {
+    const shape = layer.shapes.find((s) => s.id === id)
+    if (shape) return { layer, shape }
+  }
+  return undefined
+}
+
+/**
+ * The shape at a point: topmost visible layer first, last-drawn shape first.
+ * If none contains the point, the first with an edge within `tolerance`, so thin
+ * shapes can still be tapped.
+ */
+export function shapeAt(doc: Doc, p: Point, tolerance = 0): ShapeRef | undefined {
+  const refs = doc.layers
+    .filter((l) => l.visible)
+    .flatMap((layer) => layer.shapes.map((shape) => ({ layer, shape })))
+    .reverse()
+  return (
+    refs.find(({ shape }) => containsPoint(shape.points, p)) ??
+    refs.find(({ shape }) => distanceToOutline(shape.points, p) <= tolerance)
+  )
+}
+
+/** Move a shape by an offset, stopping at the edges of the photo. */
+export function moveShape(doc: Doc, id: string, dx: number, dy: number, photo: Size): Doc {
+  const found = findShape(doc, id)
+  if (!found) return doc
+  const { layer, shape } = found
+  const xs = shape.points.map((p) => p.x)
+  const ys = shape.points.map((p) => p.y)
+  const mx = clampOffset(dx, Math.min(...xs), Math.max(...xs), photo.width)
+  const my = clampOffset(dy, Math.min(...ys), Math.max(...ys), photo.height)
+  if (mx === 0 && my === 0) return doc
+  const points = shape.points.map((p) => ({ x: p.x + mx, y: p.y + my }))
+  return mapLayer(doc, layer.id, (l) => ({
+    ...l,
+    shapes: l.shapes.map((s) => (s.id === id ? { ...s, points } : s)),
+  }))
+}
+
+/** Limit an offset so the range min..max stays within 0..size. */
+function clampOffset(offset: number, min: number, max: number, size: number): number {
+  // `|| 0` turns -0 into 0.
+  return Math.max(Math.min(0, -min), Math.min(Math.max(0, size - max), offset)) || 0
+}
+
+export function removeShape(doc: Doc, id: string): Doc {
+  const found = findShape(doc, id)
+  if (!found) return doc
+  return mapLayer(doc, found.layer.id, (l) => ({ ...l, shapes: l.shapes.filter((s) => s.id !== id) }))
+}
+
+/** Move a shape to another layer, as that layer's newest shape. */
+export function moveShapeToLayer(doc: Doc, id: string, layerId: string): Doc {
+  const found = findShape(doc, id)
+  if (!found || found.layer.id === layerId || !findLayer(doc, layerId)) return doc
+  return addShape(removeShape(doc, id), layerId, found.shape)
 }

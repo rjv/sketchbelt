@@ -1,8 +1,8 @@
 import type { Doc, Layer, Shape } from '../doc/model'
 import type { Point } from '../view/viewport'
 
-/** Tools the user can have selected. "hand" pans; "polygon" places corners. */
-export const TOOLS = ['hand', 'polygon'] as const
+/** Tools the user can have selected. "select" picks and moves shapes; "polygon" places corners; "hand" pans. */
+export const TOOLS = ['select', 'polygon', 'hand'] as const
 export type Tool = (typeof TOOLS)[number]
 
 /** Everything about a session except its photo. Undo history is deliberately left out. */
