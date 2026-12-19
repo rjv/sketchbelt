@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { editor, type Tool } from '../lib/editor.svelte'
+  import { editor } from '../lib/editor.svelte'
+  import type { Tool } from '../lib/session/format'
 
   let { layersOpen = $bindable(false) }: { layersOpen?: boolean } = $props()
 

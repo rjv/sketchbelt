@@ -16,10 +16,8 @@ import { commit, createHistory, endMerge, redo, undo, type History } from './doc
 import { cleanPolygon, isValidPolygon } from './geometry/polygon'
 import { newId } from './ids'
 import { averageColor } from './photo/sampleColor'
+import type { SessionState, Tool } from './session/format'
 import type { Point } from './view/viewport'
-
-/** "hand" pans with one finger or the mouse; "polygon" places corners. */
-export type Tool = 'hand' | 'polygon'
 
 /** All editing state, shared by the canvas and the panels. */
 class Editor {
@@ -55,6 +53,28 @@ class Editor {
     this.activeLayerId = null
     this.draft = []
     this.pickingLayerId = null
+  }
+
+  /** Load a saved session: its photo, drawing and settings, with a fresh undo history. */
+  restore(photo: HTMLCanvasElement, state: SessionState) {
+    this.setPhoto(photo)
+    this.history = createHistory(state.doc)
+    this.activeLayerId = state.activeLayerId
+    this.tool = state.tool
+    this.outlines = state.outlines
+    this.afterDocChange()
+    this.draft = this.activeLayer ? state.draft : []
+  }
+
+  /** What to save of the current session, besides the photo. */
+  sessionState(): SessionState {
+    return {
+      doc: this.doc,
+      activeLayerId: this.activeLayerId,
+      tool: this.tool,
+      draft: this.draft,
+      outlines: this.outlines,
+    }
   }
 
   hasShapes(): boolean {

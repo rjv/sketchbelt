@@ -400,6 +400,8 @@
   function onPointerDown(e: PointerEvent) {
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return
     e.preventDefault()
+    // Take focus off any panel button or field, so Enter and other keys act on the drawing.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     canvas.setPointerCapture(e.pointerId)
     const p = localPoint(e)
     pointers.set(e.pointerId, p)

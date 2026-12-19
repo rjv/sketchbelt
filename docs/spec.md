@@ -70,7 +70,7 @@ All shapes are polygons with **straight edges only**. No snapping between shapes
 
 ## Saving
 
-- One current session (photo, layers, shapes, view settings) is autosaved to IndexedDB.
+- One current session (photo, layers, shapes, any unfinished polygon, view settings) is autosaved to IndexedDB. Zoom position and undo history are not saved.
 - Reopening the app restores the session; "New" starts over.
 - The storage design should be able to grow into a gallery of sessions later.
 - No export.

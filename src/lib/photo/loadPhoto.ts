@@ -66,6 +66,13 @@ export async function loadPhoto(file: Blob): Promise<HTMLCanvasElement> {
   }
 }
 
+/** Encode a loaded photo for storage. PNG, so its pixels come back unchanged. */
+export function encodePhoto(photo: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    photo.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("Couldn't encode the photo"))), 'image/png')
+  })
+}
+
 /** Find the first image file in a list of files or data-transfer items (drop or paste). */
 export function firstImageFile(data: DataTransfer | null): File | null {
   if (!data) return null

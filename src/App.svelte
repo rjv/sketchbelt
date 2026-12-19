@@ -5,9 +5,12 @@
   import Toolbar from './components/Toolbar.svelte'
   import { editor } from './lib/editor.svelte'
   import { firstImageFile, loadPhoto, PhotoLoadError } from './lib/photo/loadPhoto'
+  import { autosaver, restoreSession } from './lib/session/session'
 
   let error: string | null = $state(null)
   let loading = $state(false)
+  /** True at startup, until the saved session (if any) is back. */
+  let restoring = $state(true)
   let dragDepth = $state(0)
   /** Phone layout only: whether the layers bottom sheet is open. */
   let layersOpen = $state(false)
@@ -22,12 +25,31 @@
     return () => clearTimeout(t)
   })
 
+  // Save whenever anything in the session changes.
+  $effect(() => {
+    if (!editor.photo) return
+    editor.sessionState()
+    autosaver.schedule()
+  })
+
+  async function restore() {
+    try {
+      await restoreSession()
+    } catch (e) {
+      console.error(e)
+      error = "Couldn't restore your last session."
+    } finally {
+      restoring = false
+    }
+  }
+
   function dismissToast() {
     error = null
     editor.message = null
   }
 
   async function open(file: File) {
+    if (restoring) return
     if (editor.hasShapes() && !confirm('Start over with a new photo? Your shapes will be cleared.')) return
     error = null
     loading = true
@@ -96,6 +118,12 @@
   }
 
   onMount(() => {
+    restore()
+    // Phones can discard a hidden page without warning, so save right away.
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') autosaver.flush()
+    }
+    const onPageHide = () => autosaver.flush()
     const onDragEnter = (e: DragEvent) => {
       if (!hasFiles(e)) return
       e.preventDefault()
@@ -126,6 +154,8 @@
     // Stop iOS Safari from zooming the whole page on pinch outside the canvas.
     const blockPageZoom = (e: Event) => e.preventDefault()
 
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', onPageHide)
     window.addEventListener('dragenter', onDragEnter)
     window.addEventListener('dragover', onDragOver)
     window.addEventListener('dragleave', onDragLeave)
@@ -134,6 +164,8 @@
     window.addEventListener('keydown', onKeyDown)
     document.addEventListener('gesturestart', blockPageZoom)
     return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('dragenter', onDragEnter)
       window.removeEventListener('dragover', onDragOver)
       window.removeEventListener('dragleave', onDragLeave)
@@ -161,7 +193,7 @@
   <main>
     {#if editor.photo}
       <EditorCanvas photo={editor.photo} />
-    {:else}
+    {:else if !restoring}
       <div class="empty">
         <img src="./favicon.svg" alt="" width="64" height="64" />
         <h1>Start with a photo</h1>
