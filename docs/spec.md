@@ -33,7 +33,9 @@ All shapes are polygons with **straight edges only**. No snapping between shapes
   - The region's outline is traced and simplified into a polygon; the **simplification** slider defaults to aggressive (few corners).
   - The result is an ordinary editable polygon on the active layer.
   - A magnetic lasso is a possible later addition, not in v1.
-- **Point editing:** move, add, and remove corners. On a phone, a magnifier bubble appears while dragging a point.
+- **Point editing:** on the selected shape, with the Select tool. On a phone, a magnifier bubble appears while dragging a point.
+  - Drag a corner to move it. Tap or drag the handle in the middle of an edge to add one (hidden on edges too short to fit it; zoom in).
+  - Tap a corner to select it, then press "Remove corner" (Backspace/Delete or double-click on a laptop). A shape keeps at least 3 corners.
 
 ## Shape operations
 

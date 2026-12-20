@@ -105,6 +105,7 @@
     } else if (e.key === 'Escape') {
       if (editor.pickingLayerId) editor.cancelPicking()
       else if (editor.draft.length) editor.cancelDraft()
+      else if (editor.selectedCorner !== null) editor.selectCorner(null)
       else editor.selectShape(null)
     } else if (e.key === 'Backspace' || e.key === 'Delete') {
       if (editor.draft.length) {
@@ -112,7 +113,8 @@
         editor.undo()
       } else if (editor.selectedShapeId && !editor.pickingLayerId) {
         e.preventDefault()
-        editor.deleteSelected()
+        if (editor.selectedCorner !== null) editor.removeSelectedCorner()
+        else editor.deleteSelected()
       }
     } else if (key === 'v') {
       editor.setTool('select')

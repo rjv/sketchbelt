@@ -5,10 +5,13 @@ import {
   emptyDoc,
   findLayer,
   findShape,
+  insertCorner,
+  moveCorner,
   moveLayer,
   moveShape,
   moveShapeToLayer,
   nextLayerName,
+  removeCorner,
   removeLayer,
   removeShape,
   starterColor,
@@ -17,7 +20,7 @@ import {
   type LayerPatch,
 } from './doc/model'
 import { commit, createHistory, endMerge, redo, undo, type History } from './doc/history'
-import { cleanPolygon, isValidPolygon } from './geometry/polygon'
+import { cleanPolygon, distance, isValidPolygon } from './geometry/polygon'
 import { newId } from './ids'
 import { averageColor } from './photo/sampleColor'
 import type { SessionState, Tool } from './session/format'
@@ -33,6 +36,11 @@ class Editor {
   activeLayerId = $state<string | null>(null)
   /** The selected shape. It's always on the active layer, and that layer is visible. */
   selectedShapeId = $state<string | null>(null)
+  /**
+   * The selected corner of the selected shape. Held as the point itself, so it
+   * lapses by itself when that corner changes or another shape is selected.
+   */
+  private cornerPoint = $state.raw<Point | null>(null)
   tool = $state<Tool>('polygon')
   /** Corners of the polygon being drawn, in photo pixels. Not part of undo history. */
   draft = $state.raw<Point[]>([])
@@ -46,6 +54,11 @@ class Editor {
   activeLayer = $derived(findLayer(this.history.present, this.activeLayerId) ?? null)
   pickingLayer = $derived(findLayer(this.history.present, this.pickingLayerId) ?? null)
   selectedShape = $derived(findShape(this.history.present, this.selectedShapeId)?.shape ?? null)
+  /** Index of the selected corner within the selected shape, or null. */
+  selectedCorner = $derived.by(() => {
+    const index = this.cornerPoint ? (this.selectedShape?.points.indexOf(this.cornerPoint) ?? -1) : -1
+    return index < 0 ? null : index
+  })
   canUndo = $derived(this.draft.length > 0 || this.history.past.length > 0)
   canRedo = $derived(this.draft.length === 0 && this.history.future.length > 0)
 
@@ -190,6 +203,7 @@ class Editor {
   selectShape(id: string | null) {
     const found = findShape(this.doc, id)
     this.selectedShapeId = found ? found.shape.id : null
+    this.cornerPoint = null
     if (found) this.activeLayerId = found.layer.id
   }
 
@@ -206,6 +220,51 @@ class Editor {
   moveSelectedToLayer(layerId: string) {
     if (!this.selectedShapeId) return
     this.change(updateLayer(moveShapeToLayer(this.doc, this.selectedShapeId, layerId), layerId, { visible: true }))
+  }
+
+  // --- Corners of the selected shape ---------------------------------------
+
+  /** Select a corner of the selected shape; null deselects. */
+  selectCorner(index: number | null) {
+    this.cornerPoint = index === null ? null : (this.selectedShape?.points[index] ?? null)
+  }
+
+  /** Move a corner and select it. */
+  moveCorner(index: number, to: Point) {
+    if (this.selectedShapeId) this.placeCorner(moveCorner(this.doc, this.selectedShapeId, index, to), to)
+  }
+
+  /** Add a corner on the edge after corner `index`, and select it. */
+  insertCorner(index: number, at: Point) {
+    if (this.selectedShapeId) this.placeCorner(insertCorner(this.doc, this.selectedShapeId, index, at), at)
+  }
+
+  private placeCorner(next: Doc, at: Point) {
+    if (next === this.doc) {
+      this.message = "The corner can't go there: the shape would have no area."
+      return
+    }
+    this.change(next)
+    // Tidying the shape can renumber its corners, so find the placed one by position.
+    const points = this.selectedShape?.points ?? []
+    this.cornerPoint = points.reduce<Point | null>(
+      (best, p) => (best && distance(best, at) <= distance(p, at) ? best : p),
+      null,
+    )
+  }
+
+  removeSelectedCorner() {
+    const shape = this.selectedShape
+    if (!shape || this.selectedCorner === null) return
+    const next = removeCorner(this.doc, shape.id, this.selectedCorner)
+    if (next === this.doc) {
+      this.message =
+        shape.points.length <= 3
+          ? 'A shape needs at least 3 corners.'
+          : "That corner can't be removed: the shape would have no area."
+      return
+    }
+    this.change(next)
   }
 
   // --- Polygon tool --------------------------------------------------------

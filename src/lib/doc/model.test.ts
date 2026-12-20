@@ -4,16 +4,20 @@ import {
   addShape,
   emptyDoc,
   findShape,
+  insertCorner,
+  moveCorner,
   moveLayer,
   moveShape,
   moveShapeToLayer,
   nextLayerName,
+  removeCorner,
   removeLayer,
   removeShape,
   shapeAt,
   updateLayer,
   type Doc,
 } from './model'
+import { signedArea } from '../geometry/polygon'
 
 function threeLayers(): Doc {
   let doc = emptyDoc()
@@ -148,5 +152,60 @@ describe('shape operations', () => {
     const doc = drawing()
     expect(moveShapeToLayer(doc, 'a1', 'a')).toBe(doc)
     expect(moveShapeToLayer(doc, 'a1', 'missing')).toBe(doc)
+  })
+})
+
+describe('corner operations', () => {
+  const pts = (...xy: [number, number][]) => xy.map(([x, y]) => ({ x, y }))
+  const square = pts([0, 0], [10, 0], [10, 10], [0, 10])
+  const triangle = pts([0, 0], [10, 0], [0, 10])
+  const withShape = (points: { x: number; y: number }[]) => addShape(threeLayers(), 'b', { id: 's', points })
+  const corners = (doc: Doc) => findShape(doc, 's')!.shape.points
+
+  it('moves a corner and leaves the original doc alone', () => {
+    const doc = withShape(square)
+    expect(corners(moveCorner(doc, 's', 2, { x: 20, y: 15 }))).toEqual(pts([0, 0], [10, 0], [20, 15], [0, 10]))
+    expect(corners(doc)).toEqual(square)
+  })
+
+  it('keeps the winding clockwise when a corner crosses the opposite edge', () => {
+    const moved = corners(moveCorner(withShape(triangle), 's', 0, { x: 20, y: 20 }))
+    expect(moved).toHaveLength(3)
+    expect(moved).toContainEqual({ x: 20, y: 20 })
+    expect(signedArea(moved)).toBeGreaterThan(0)
+  })
+
+  it('merges a corner dropped on its neighbour', () => {
+    expect(corners(moveCorner(withShape(square), 's', 1, { x: 10, y: 10 }))).toEqual(pts([0, 0], [10, 10], [0, 10]))
+  })
+
+  it('refuses a move that leaves no area', () => {
+    const doc = withShape(triangle)
+    expect(moveCorner(doc, 's', 0, { x: 5, y: 5 })).toBe(doc)
+    expect(moveCorner(doc, 's', 0, { x: 10, y: 0 })).toBe(doc)
+  })
+
+  it('inserts a corner after the given one, including on the closing edge', () => {
+    const doc = withShape(square)
+    expect(corners(insertCorner(doc, 's', 0, { x: 5, y: 0 }))).toEqual(pts([0, 0], [5, 0], [10, 0], [10, 10], [0, 10]))
+    expect(corners(insertCorner(doc, 's', 3, { x: -5, y: 5 }))).toEqual([...square, { x: -5, y: 5 }])
+  })
+
+  it('removes a corner', () => {
+    expect(corners(removeCorner(withShape(square), 's', 1))).toEqual(pts([0, 0], [10, 10], [0, 10]))
+  })
+
+  it('refuses to remove a corner from a triangle, or one that leaves no area', () => {
+    const doc = withShape(triangle)
+    expect(removeCorner(doc, 's', 1)).toBe(doc)
+    const flat = withShape(pts([0, 0], [5, 0], [10, 0], [5, 10]))
+    expect(removeCorner(flat, 's', 3)).toBe(flat)
+  })
+
+  it('returns the same doc when nothing changes', () => {
+    const doc = withShape(square)
+    expect(moveCorner(doc, 's', 0, { x: 0, y: 0 })).toBe(doc)
+    expect(moveCorner(doc, 's', 9, { x: 5, y: 5 })).toBe(doc)
+    expect(insertCorner(doc, 'missing', 0, { x: 5, y: 5 })).toBe(doc)
   })
 })

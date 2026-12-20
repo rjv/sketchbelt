@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { inkFor } from '../lib/color'
-  import { moveShape, shapeAt, type Layer } from '../lib/doc/model'
+  import { insertCorner, moveCorner, moveShape, shapeAt, type Doc, type Layer } from '../lib/doc/model'
   import { editor } from '../lib/editor.svelte'
+  import { handleAt, shapeHandles, type Handle } from '../lib/geometry/handles'
   import { containsPoint, distance, distanceToOutline } from '../lib/geometry/polygon'
   import {
     fitView,
@@ -43,9 +44,10 @@
    * pick: the eyedropper sampling under the pointer until release;
    * press: a press with the select tool that may become a tap or a drag;
    * drag: the selected shape following the pointer until release;
+   * corner: a corner of the selected shape following the pointer until release;
    * idle: ignoring pointers until all are lifted (e.g. after a pinch).
    */
-  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'pick' | 'press' | 'drag' | 'idle'
+  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'pick' | 'press' | 'drag' | 'corner' | 'idle'
   let mode: Mode = $state('none')
   const pointers = new Map<number, Point>()
   let pointerType = 'mouse'
@@ -57,19 +59,26 @@
   /** Eyedropper preview: screen point and colour under it. */
   let pickPreview: { at: Point; color: string } | null = null
   let spaceHeld = $state(false)
-  /** Where a select-tool press started, and whether it was on the selected shape. */
-  let press: { at: Point; onSelected: boolean } | null = null
+  /** Where a select-tool press started, and what part of the selected shape (if any) it was on. */
+  let press: { at: Point; onSelected: boolean; handle: Handle | null } | null = null
+  /**
+   * The corner being dragged (a new one, if dragging a midpoint) and where it is now.
+   * `points` are the shape's corners when the drag began. Applied on release.
+   */
+  let cornerDrag: { handle: Handle; to: Point; points: Point[] } | null = null
+  /** Clicks in a row on corners, so a double-click only removes a corner if both clicks hit one. */
+  let cornerClicks = 0
   /** How far the selected shape has been dragged, in photo pixels. Applied on release. */
   let dragOffset: Point | null = null
   /** What a mouse is over while the select tool is idle. */
-  let over: 'nothing' | 'shape' | 'selected' = $state('nothing')
+  let over: 'nothing' | 'shape' | 'selected' | 'handle' = $state('nothing')
 
   const cursor = $derived.by(() => {
     if (mode === 'pan') return 'grabbing'
     if (spaceHeld || (editor.tool === 'hand' && !editor.pickingLayerId)) return 'grab'
-    if (mode === 'drag') return 'move'
+    if (mode === 'drag' || mode === 'corner') return 'move'
     if (editor.tool === 'select' && !editor.pickingLayerId) {
-      return over === 'selected' ? 'move' : over === 'shape' ? 'pointer' : 'default'
+      return over === 'selected' ? 'move' : over === 'shape' || over === 'handle' ? 'pointer' : 'default'
     }
     return 'crosshair'
   })
@@ -87,6 +96,7 @@
     void editor.draft
     void editor.activeLayerId
     void editor.selectedShapeId
+    void editor.selectedCorner
     void editor.outlines
     void editor.pickingLayerId
     requestDraw()
@@ -98,6 +108,7 @@
     void editor.pickingLayerId
     candidate = null
     pickPreview = null
+    cornerDrag = null
     requestDraw()
   })
 
@@ -125,6 +136,24 @@
     if (pointerType === 'mouse') drawPickPreview()
   }
 
+  /** The document as it would be if the drag in progress ended now. */
+  function previewDoc(): Doc {
+    const id = editor.selectedShapeId
+    if (id && dragOffset) return moveShape(editor.doc, id, dragOffset.x, dragOffset.y, photoSize)
+    if (id && cornerDrag && cornerDragValid()) {
+      const { handle, to } = cornerDrag
+      return handle.kind === 'corner'
+        ? moveCorner(editor.doc, id, handle.index, to)
+        : insertCorner(editor.doc, id, handle.index, to)
+    }
+    return editor.doc
+  }
+
+  /** False if the shape changed under the drag, e.g. by undoing with the keyboard. */
+  function cornerDragValid(): boolean {
+    return cornerDrag !== null && editor.selectedShape?.points === cornerDrag.points
+  }
+
   /** Draw the photo, layers and polygon in progress through view `v`. */
   function drawScene(v: View) {
     if (!ctx) return
@@ -141,8 +170,7 @@
     // Layers bottom to top. Each layer fills as one path so its overlapping
     // shapes merge into a single flat colour.
     const selectedId = editor.selectedShapeId
-    const doc =
-      dragOffset && selectedId ? moveShape(editor.doc, selectedId, dragOffset.x, dragOffset.y, photoSize) : editor.doc
+    const doc = previewDoc()
     for (const layer of doc.layers) {
       if (!layer.visible || layer.shapes.length === 0) continue
       const path = layerPath(layer)
@@ -170,7 +198,19 @@
     if (active && selected) {
       ctx.lineWidth = 3.5 * px
       ctx.stroke(layerPath({ ...active, shapes: [selected] }))
-      for (const p of selected.points) dot(p, 5 * px, '#ffffff', px)
+      const dragged = cornerDrag?.to
+      if (editor.tool === 'select' && !editor.pickingLayerId && mode !== 'drag' && mode !== 'corner') {
+        for (const h of shapeHandles(selected.points, handleRadius())) {
+          if (h.kind === 'midpoint') dot(h.at, 3.5 * px, ACCENT, px)
+        }
+      }
+      selected.points.forEach((p, i) => {
+        const isDragged = dragged && p.x === dragged.x && p.y === dragged.y
+        // On touch the loupe's crosshair marks the spot; a dot would hide it.
+        if (isDragged && pointerType !== 'mouse') return
+        const highlight = isDragged || (!dragged && i === editor.selectedCorner)
+        dot(p, (highlight ? 7 : 5) * px, highlight ? ACCENT : '#ffffff', px)
+      })
     }
 
     drawDraft(px)
@@ -183,12 +223,18 @@
 
   /**
    * Touch and pen only: a magnified view, offset above the finger, of the spot
-   * where the corner will land or the colour will be sampled.
+   * where the corner being placed or dragged will land or the colour will be sampled.
    */
   function drawLoupe() {
     if (!ctx || pointerType === 'mouse') return
     const focus =
-      mode === 'place' ? candidate : mode === 'pick' && pickPreview ? screenToWorld(view, pickPreview.at) : null
+      mode === 'place'
+        ? candidate
+        : mode === 'corner' && cornerDrag
+          ? cornerDrag.to
+          : mode === 'pick' && pickPreview
+            ? screenToWorld(view, pickPreview.at)
+            : null
     if (!focus) return
 
     const at = worldToScreen(view, focus)
@@ -426,6 +472,16 @@
     return (pointerType === 'mouse' ? 4 : 14) / view.scale
   }
 
+  /** How far from a corner or midpoint handle still grabs it, in photo pixels. */
+  function handleRadius() {
+    return (pointerType === 'mouse' ? 10 : 24) / view.scale
+  }
+
+  function selectedHandleAt(p: Point): Handle | null {
+    const points = editor.selectedShape?.points
+    return points ? handleAt(points, p, handleRadius()) : null
+  }
+
   function onSelectedShape(p: Point): boolean {
     const points = editor.selectedShape?.points
     return !!points && (containsPoint(points, p) || distanceToOutline(points, p) <= hitTolerance())
@@ -433,7 +489,9 @@
 
   function updateOver(screen: Point) {
     const p = screenToWorld(view, screen)
-    over = onSelectedShape(p) ? 'selected' : shapeAt(editor.doc, p, hitTolerance()) ? 'shape' : 'nothing'
+    if (selectedHandleAt(p)) over = 'handle'
+    else if (onSelectedShape(p)) over = 'selected'
+    else over = shapeAt(editor.doc, p, hitTolerance()) ? 'shape' : 'nothing'
   }
 
   /** Forget the gesture in progress without applying it. */
@@ -442,6 +500,8 @@
     pickPreview = null
     press = null
     dragOffset = null
+    cornerDrag = null
+    cornerClicks = 0
   }
 
   function onPointerDown(e: PointerEvent) {
@@ -470,7 +530,10 @@
       samplePick(p)
     } else if (editor.tool === 'select') {
       mode = 'press'
-      press = { at: p, onSelected: onSelectedShape(screenToWorld(view, p)) }
+      const at = screenToWorld(view, p)
+      press = { at: p, onSelected: onSelectedShape(at), handle: selectedHandleAt(at) }
+      // Show the touch-sized handles if this is the first touch.
+      requestDraw()
     } else if (editor.tool === 'polygon') {
       if (!editor.activeLayer) {
         editor.message = 'Add a layer first.'
@@ -518,16 +581,28 @@
       requestDraw()
     } else if (mode === 'pick') {
       samplePick(p)
-    } else if (press && (mode === 'press' || mode === 'drag')) {
+    } else if (press && (mode === 'press' || mode === 'drag' || mode === 'corner')) {
       if (mode === 'press' && distance(press.at, p) > (pointerType === 'mouse' ? 3 : 8)) {
-        // Only the selected shape can be dragged; any other drag does nothing.
-        mode = press.onSelected ? 'drag' : 'idle'
+        // Only the selected shape and its handles can be dragged; any other drag does nothing.
+        mode = press.handle ? 'corner' : press.onSelected ? 'drag' : 'idle'
       }
       if (mode === 'drag') {
         dragOffset = { x: (p.x - press.at.x) / view.scale, y: (p.y - press.at.y) / view.scale }
         requestDraw()
+      } else if (mode === 'corner' && press.handle && editor.selectedShape) {
+        // Keep the corner's offset from the pointer, so it doesn't jump when grabbed off-centre.
+        const { handle } = press
+        const start = worldToScreen(view, handle.at)
+        const to = toPhoto({ x: start.x + p.x - press.at.x, y: start.y + p.y - press.at.y })
+        cornerDrag = { handle, to, points: cornerDrag?.points ?? editor.selectedShape.points }
+        requestDraw()
       }
     }
+  }
+
+  function placeCorner(handle: Handle, to: Point) {
+    if (handle.kind === 'corner') editor.moveCorner(handle.index, to)
+    else editor.insertCorner(handle.index, to)
   }
 
   function onPointerUp(e: PointerEvent) {
@@ -542,13 +617,24 @@
     } else if (mode === 'pick') {
       if (pickPreview) editor.pickColor(pickPreview.color)
       pickPreview = null
+    } else if (mode === 'press' && press?.handle) {
+      const { handle } = press
+      if (handle.kind === 'corner') editor.selectCorner(handle.index)
+      else placeCorner(handle, handle.at)
+      cornerClicks = handle.kind === 'corner' ? cornerClicks + 1 : 0
     } else if (mode === 'press') {
+      cornerClicks = 0
       editor.selectShape(shapeAt(editor.doc, screenToWorld(view, p), hitTolerance())?.shape.id ?? null)
     } else if (mode === 'drag' && dragOffset) {
       editor.moveSelected(dragOffset.x, dragOffset.y)
+      cornerClicks = 0
+    } else if (mode === 'corner' && cornerDrag) {
+      if (cornerDragValid()) placeCorner(cornerDrag.handle, cornerDrag.to)
+      cornerClicks = 0
     }
     press = null
     dragOffset = null
+    cornerDrag = null
     if (e.pointerType === 'mouse' && editor.tool === 'select') updateOver(p)
 
     // After a pinch, ignore the remaining finger until it lifts too.
@@ -561,6 +647,12 @@
     cancelGesture()
     mode = pointers.size === 0 ? 'none' : 'idle'
     requestDraw()
+  }
+
+  function onDoubleClick() {
+    if (pointerType !== 'mouse' || editor.tool !== 'select' || cornerClicks < 2) return
+    cornerClicks = 0
+    editor.removeSelectedCorner()
   }
 
   function onPointerLeave() {
@@ -701,6 +793,7 @@
     onpointerup={onPointerUp}
     onpointercancel={onPointerCancel}
     onpointerleave={onPointerLeave}
+    ondblclick={onDoubleClick}
     oncontextmenu={(e) => e.preventDefault()}
   ></canvas>
 
@@ -722,6 +815,12 @@
       >
         Done
       </button>
+    </div>
+  {:else if editor.selectedCorner !== null}
+    <div class="banner">
+      <span class="count">Corner {editor.selectedCorner + 1} of {editor.selectedShape?.points.length}</span>
+      <button type="button" class="danger" onclick={() => editor.removeSelectedCorner()}>Remove corner</button>
+      <button type="button" onclick={() => editor.selectCorner(null)} aria-label="Deselect corner">×</button>
     </div>
   {:else if editor.selectedShape}
     <div class="banner">
@@ -771,6 +870,8 @@
     display: flex;
     align-items: center;
     gap: 0.75rem;
+    /* Without this, `left: 50%` limits it to half the screen and buttons spill out. */
+    width: max-content;
     max-width: calc(100% - 24px);
     padding: 0.4rem 0.4rem 0.4rem 0.75rem;
     background: var(--panel);

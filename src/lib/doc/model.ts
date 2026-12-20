@@ -1,4 +1,4 @@
-import { containsPoint, distanceToOutline } from '../geometry/polygon'
+import { cleanPolygon, containsPoint, distanceToOutline, isValidPolygon } from '../geometry/polygon'
 import type { Point, Size } from '../view/viewport'
 
 export interface Shape {
@@ -127,21 +127,57 @@ export function shapeAt(doc: Doc, p: Point, tolerance = 0): ShapeRef | undefined
   )
 }
 
+/** Replace a shape's corners. */
+function setPoints(doc: Doc, { layer, shape }: ShapeRef, points: Point[]): Doc {
+  return mapLayer(doc, layer.id, (l) => ({
+    ...l,
+    shapes: l.shapes.map((s) => (s.id === shape.id ? { ...s, points } : s)),
+  }))
+}
+
 /** Move a shape by an offset, stopping at the edges of the photo. */
 export function moveShape(doc: Doc, id: string, dx: number, dy: number, photo: Size): Doc {
   const found = findShape(doc, id)
   if (!found) return doc
-  const { layer, shape } = found
+  const { shape } = found
   const xs = shape.points.map((p) => p.x)
   const ys = shape.points.map((p) => p.y)
   const mx = clampOffset(dx, Math.min(...xs), Math.max(...xs), photo.width)
   const my = clampOffset(dy, Math.min(...ys), Math.max(...ys), photo.height)
   if (mx === 0 && my === 0) return doc
   const points = shape.points.map((p) => ({ x: p.x + mx, y: p.y + my }))
-  return mapLayer(doc, layer.id, (l) => ({
-    ...l,
-    shapes: l.shapes.map((s) => (s.id === id ? { ...s, points } : s)),
-  }))
+  return setPoints(doc, found, points)
+}
+
+/**
+ * Change a shape's corners, tidying the result like a newly drawn shape. Corners that
+ * land on a neighbour merge with it, and the order may reverse to stay clockwise, so
+ * corner indexes can change. Returns the same doc if `index` doesn't exist, nothing
+ * changes, or the shape would be left with fewer than 3 corners or no area.
+ */
+function editCorners(doc: Doc, id: string, index: number, edit: (points: Point[]) => void): Doc {
+  const found = findShape(doc, id)
+  if (!found?.shape.points[index]) return doc
+  const before = found.shape.points
+  const edited = [...before]
+  edit(edited)
+  const points = cleanPolygon(edited)
+  if (!isValidPolygon(points)) return doc
+  const same = points.length === before.length && points.every((p, i) => p.x === before[i].x && p.y === before[i].y)
+  return same ? doc : setPoints(doc, found, points)
+}
+
+export function moveCorner(doc: Doc, id: string, index: number, to: Point): Doc {
+  return editCorners(doc, id, index, (points) => points.splice(index, 1, to))
+}
+
+/** Add a corner on the edge that follows corner `index`. */
+export function insertCorner(doc: Doc, id: string, index: number, at: Point): Doc {
+  return editCorners(doc, id, index, (points) => points.splice(index + 1, 0, at))
+}
+
+export function removeCorner(doc: Doc, id: string, index: number): Doc {
+  return editCorners(doc, id, index, (points) => points.splice(index, 1))
 }
 
 /** Limit an offset so the range min..max stays within 0..size. */
