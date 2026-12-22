@@ -26,6 +26,8 @@ const record = () => structuredClone(serializeSession(state, 123)) as any
 describe('session format', () => {
   it('round-trips exactly', () => {
     expect(parseSession(record())).toEqual(state)
+    const freehand = { ...state, tool: 'freehand' as const }
+    expect(parseSession(structuredClone(serializeSession(freehand, 456)))).toEqual(freehand)
   })
 
   it('falls back to defaults for bad settings', () => {

@@ -120,6 +120,8 @@
       editor.setTool('select')
     } else if (key === 'p') {
       editor.setTool('polygon')
+    } else if (key === 'f') {
+      editor.setTool('freehand')
     } else if (key === 'h') {
       editor.setTool('hand')
     }

@@ -50,17 +50,20 @@ export function containsPoint(points: readonly Point[], p: Point): boolean {
   return winding !== 0
 }
 
+/** Distance from a point to a line segment `a`–`b`. */
+export function distanceToSegment(p: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const length2 = dx * dx + dy * dy
+  const t = length2 === 0 ? 0 : Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length2))
+  return distance(p, { x: a.x + t * dx, y: a.y + t * dy })
+}
+
 /** Distance from a point to the nearest edge of a polygon. */
 export function distanceToOutline(points: readonly Point[], p: Point): number {
   let nearest = Infinity
   for (let i = 0; i < points.length; i++) {
-    const a = points[i]
-    const b = points[(i + 1) % points.length]
-    const dx = b.x - a.x
-    const dy = b.y - a.y
-    const length2 = dx * dx + dy * dy
-    const t = length2 === 0 ? 0 : Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / length2))
-    nearest = Math.min(nearest, distance(p, { x: a.x + t * dx, y: a.y + t * dy }))
+    nearest = Math.min(nearest, distanceToSegment(p, points[i], points[(i + 1) % points.length]))
   }
   return nearest
 }

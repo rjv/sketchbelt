@@ -18,6 +18,12 @@
       icon: 'M5 19 L9 5 L19 9 L16 18 Z',
     },
     {
+      id: 'freehand',
+      label: 'Freehand',
+      key: 'F',
+      icon: 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z',
+    },
+    {
       id: 'hand',
       label: 'Move view',
       key: 'H',
@@ -92,7 +98,7 @@
     align-items: center;
     justify-content: center;
     gap: 2px;
-    min-width: clamp(44px, 14vw, 56px);
+    min-width: clamp(42px, 11vw, 56px);
     height: 48px;
     padding: 0 2px;
     border: 0;

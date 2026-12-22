@@ -277,18 +277,24 @@ class Editor {
     this.draft = [...this.draft, p]
   }
 
-  /** Close the polygon being drawn and add it to the active layer. Returns whether it was added. */
-  closeDraft(): boolean {
+  /** Add a cleaned, valid polygon to the active layer in a single undo step. */
+  addPolygon(rawPoints: readonly Point[]): boolean {
     const layer = this.activeLayer
-    const points = cleanPolygon(this.draft)
-    if (!layer || !isValidPolygon(points)) {
-      if (this.draft.length >= 3) this.message = 'That shape has no area. Spread the corners out.'
-      return false
-    }
+    const points = cleanPolygon(rawPoints)
+    if (!layer || !isValidPolygon(points)) return false
     let doc = addShape(this.doc, layer.id, { id: newId(), points })
     // A new shape on a hidden layer would vanish, so show the layer.
     if (!layer.visible) doc = updateLayer(doc, layer.id, { visible: true })
     this.change(doc)
+    return true
+  }
+
+  /** Close the polygon being drawn and add it to the active layer. Returns whether it was added. */
+  closeDraft(): boolean {
+    if (!this.addPolygon(this.draft)) {
+      if (this.draft.length >= 3) this.message = 'That shape has no area. Spread the corners out.'
+      return false
+    }
     this.draft = []
     return true
   }
@@ -301,7 +307,7 @@ class Editor {
     this.tool = tool
     this.draft = []
     // Keep the selection while moving the view, but not while drawing.
-    if (tool === 'polygon') this.selectedShapeId = null
+    if (tool === 'polygon' || tool === 'freehand') this.selectedShapeId = null
   }
 }
 

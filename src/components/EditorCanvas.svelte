@@ -4,7 +4,8 @@
   import { insertCorner, moveCorner, moveShape, shapeAt, type Doc, type Layer } from '../lib/doc/model'
   import { editor } from '../lib/editor.svelte'
   import { handleAt, shapeHandles, type Handle } from '../lib/geometry/handles'
-  import { containsPoint, distance, distanceToOutline } from '../lib/geometry/polygon'
+  import { containsPoint, distance, distanceToOutline, isValidPolygon, signedArea } from '../lib/geometry/polygon'
+  import { freehandTolerance, freehandToPolygon } from '../lib/geometry/simplify'
   import {
     fitView,
     keepInView,
@@ -41,19 +42,24 @@
    * What the current pointer gesture is doing:
    * pan: one pointer moving the view; pinch: two pointers zooming and panning;
    * place: a polygon corner following the pointer until release;
+   * draw: a freehand outline following the pointer until release;
    * pick: the eyedropper sampling under the pointer until release;
    * press: a press with the select tool that may become a tap or a drag;
    * drag: the selected shape following the pointer until release;
    * corner: a corner of the selected shape following the pointer until release;
    * idle: ignoring pointers until all are lifted (e.g. after a pinch).
    */
-  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'pick' | 'press' | 'drag' | 'corner' | 'idle'
+  type Mode = 'none' | 'pan' | 'pinch' | 'place' | 'draw' | 'pick' | 'press' | 'drag' | 'corner' | 'idle'
   let mode: Mode = $state('none')
   const pointers = new Map<number, Point>()
   let pointerType = 'mouse'
 
   /** Corner being placed, in photo pixels; follows the pointer until release. */
   let candidate: Point | null = null
+  /** Points of the freehand outline being drawn, in photo pixels. */
+  let stroke: Point[] = []
+  /** Current tip of the freehand outline, in photo pixels (keeps the preview and loupe exact). */
+  let strokeTip: Point | null = null
   /** Mouse position when hovering, in screen pixels. */
   let hover: Point | null = null
   /** Eyedropper preview: screen point and colour under it. */
@@ -107,6 +113,8 @@
     void editor.tool
     void editor.pickingLayerId
     candidate = null
+    stroke = []
+    strokeTip = null
     pickPreview = null
     cornerDrag = null
     requestDraw()
@@ -214,6 +222,7 @@
     }
 
     drawDraft(px)
+    drawStroke(px)
   }
 
   const LOUPE_RADIUS = 60
@@ -230,11 +239,13 @@
     const focus =
       mode === 'place'
         ? candidate
-        : mode === 'corner' && cornerDrag
-          ? cornerDrag.to
-          : mode === 'pick' && pickPreview
-            ? screenToWorld(view, pickPreview.at)
-            : null
+        : mode === 'draw'
+          ? strokeTip
+          : mode === 'corner' && cornerDrag
+            ? cornerDrag.to
+            : mode === 'pick' && pickPreview
+              ? screenToWorld(view, pickPreview.at)
+              : null
     if (!focus) return
 
     const at = worldToScreen(view, focus)
@@ -379,6 +390,45 @@
     if (candidate && !closing && pointerType === 'mouse') dot(candidate, 6 * px, '#ffffff', px)
   }
 
+  function drawStroke(px: number) {
+    if (!ctx || stroke.length === 0) return
+    const last = stroke[stroke.length - 1]
+    const points =
+      strokeTip && (strokeTip.x !== last.x || strokeTip.y !== last.y) ? [...stroke, strokeTip] : stroke
+
+    // Preview fill of the outline so far, in the active layer's colour.
+    if (points.length >= 3 && editor.activeLayer) {
+      ctx.beginPath()
+      points.forEach((p, i) => (i === 0 ? ctx!.moveTo(p.x, p.y) : ctx!.lineTo(p.x, p.y)))
+      ctx.closePath()
+      ctx.globalAlpha = 0.35
+      ctx.fillStyle = editor.activeLayer.color
+      ctx.fill()
+      ctx.globalAlpha = 1
+    }
+
+    // Drawn stroke so far, plus a dashed closing edge back to the start.
+    if (points.length > 1) {
+      ctx.strokeStyle = ACCENT
+      ctx.lineWidth = 2 * px
+      ctx.beginPath()
+      points.forEach((p, i) => (i === 0 ? ctx!.moveTo(p.x, p.y) : ctx!.lineTo(p.x, p.y)))
+      ctx.stroke()
+
+      const tip = points[points.length - 1]
+      ctx.setLineDash([6 * px, 4 * px])
+      ctx.globalAlpha = 0.6
+      ctx.beginPath()
+      ctx.moveTo(tip.x, tip.y)
+      ctx.lineTo(points[0].x, points[0].y)
+      ctx.stroke()
+      ctx.globalAlpha = 1
+      ctx.setLineDash([])
+    }
+
+    dot(points[0], 4.5 * px, ACCENT, px)
+  }
+
   function dot(p: Point, r: number, fill: string, px: number) {
     if (!ctx) return
     ctx.beginPath()
@@ -497,6 +547,8 @@
   /** Forget the gesture in progress without applying it. */
   function cancelGesture() {
     candidate = null
+    stroke = []
+    strokeTip = null
     pickPreview = null
     press = null
     dragOffset = null
@@ -543,6 +595,17 @@
       mode = 'place'
       candidate = toPhoto(p)
       requestDraw()
+    } else if (editor.tool === 'freehand') {
+      if (!editor.activeLayer) {
+        editor.message = 'Add a layer first.'
+        mode = 'idle'
+        return
+      }
+      const at = toPhoto(p)
+      mode = 'draw'
+      stroke = [at]
+      strokeTip = at
+      requestDraw()
     }
   }
 
@@ -579,6 +642,13 @@
     } else if (mode === 'place') {
       candidate = toPhoto(p)
       requestDraw()
+    } else if (mode === 'draw') {
+      const at = toPhoto(p)
+      strokeTip = at
+      const last = stroke[stroke.length - 1]
+      // Record points every couple of screen pixels so pausing doesn't pile up duplicates.
+      if (!last || distance(last, at) * view.scale >= 2) stroke.push(at)
+      requestDraw()
     } else if (mode === 'pick') {
       samplePick(p)
     } else if (press && (mode === 'press' || mode === 'drag' || mode === 'corner')) {
@@ -600,6 +670,25 @@
     }
   }
 
+  /** Minimum enclosed area on screen (screen px²) to keep a freehand shape. */
+  const MIN_STROKE_SCREEN_AREA = 64
+
+  function finishStroke(points: Point[]) {
+    const start = points[0]
+    let maxSpan = 0
+    for (const pt of points) maxSpan = Math.max(maxSpan, distance(start, pt))
+    if (maxSpan * view.scale < 6) {
+      editor.message = 'Drag to draw an outline.'
+      return
+    }
+    const tolerance = freehandTolerance(points, view.scale, pointerType !== 'mouse')
+    const polygon = freehandToPolygon(points, tolerance)
+    const screenArea = Math.abs(signedArea(polygon)) * view.scale * view.scale
+    if (!isValidPolygon(polygon) || screenArea < MIN_STROKE_SCREEN_AREA || !editor.addPolygon(polygon)) {
+      editor.message = 'That outline is too small to make a shape.'
+    }
+  }
+
   function placeCorner(handle: Handle, to: Point) {
     if (handle.kind === 'corner') editor.moveCorner(handle.index, to)
     else editor.insertCorner(handle.index, to)
@@ -614,6 +703,13 @@
       if (closesDraft(p)) editor.closeDraft()
       else editor.addDraftPoint(toPhoto(p))
       candidate = null
+    } else if (mode === 'draw' && stroke.length > 0) {
+      const at = toPhoto(p)
+      const last = stroke[stroke.length - 1]
+      if (at.x !== last.x || at.y !== last.y) stroke.push(at)
+      finishStroke(stroke)
+      stroke = []
+      strokeTip = null
     } else if (mode === 'pick') {
       if (pickPreview) editor.pickColor(pickPreview.color)
       pickPreview = null
@@ -715,6 +811,10 @@
         spaceHeld = true
         requestDraw()
       }
+    } else if (e.key === 'Escape' && mode === 'draw') {
+      cancelGesture()
+      mode = 'idle'
+      requestDraw()
     } else if (e.key === '+' || e.key === '=') {
       zoomBy(1.25)
     } else if (e.key === '-' || e.key === '_') {
